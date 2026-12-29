@@ -550,6 +550,7 @@ def _cmd_share(args: argparse.Namespace) -> int:
         policy=args.policy,
         pack_name=args.name,
         include_prereqs=not args.only,
+        include_notes=args.include_notes,
         out_file=Path(args.out) if args.out else None,
         gist=args.gist,
         public=args.public,
@@ -580,9 +581,14 @@ def _cmd_import(args: argparse.Namespace) -> int:
         merge=do_merge,
         track=not args.no_track,
     )
-    pol_note = f", {len(res['policies'])} policy(ies)" if res.get("policies") else ""
+    extras: list[str] = []
+    if res.get("policies"):
+        extras.append(f"{len(res['policies'])} policy(ies)")
+    if res.get("notes"):
+        extras.append(f"{len(res['notes'])} note(s)")
+    extra_note = f", {', '.join(extras)}" if extras else ""
     lines = [
-        f"Imported pack '{res['pack']}': {len(res['imported'])} added, {len(res['merged'])} merged, {len(res['skipped'])} skipped{pol_note}."
+        f"Imported pack '{res['pack']}': {len(res['imported'])} added, {len(res['merged'])} merged, {len(res['skipped'])} skipped{extra_note}."
     ]
     if res.get("similar_existing"):
         lines.append("Possible near-duplicate existing skills:")
@@ -851,6 +857,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_shr.add_argument("--domain", help="Share all skills in a domain")
     s_shr.add_argument("--policy", help="Share a standalone pedagogy policy from Learning/policies/pedagogy/")
     s_shr.add_argument("--only", action="store_true", help="Share only the named skill(s) without prerequisites")
+    s_shr.add_argument("--include-notes", action="store_true", help="Bundle linked evergreen explanation notes in the shared Gist")
     s_shr.add_argument("--name", help="Pack display name")
     s_shr.add_argument("--out", help="Write single shareable Markdown file to this path")
     s_shr.add_argument("--gist", action="store_true", help="Publish as a GitHub Gist via `gh` (unlisted by default)")

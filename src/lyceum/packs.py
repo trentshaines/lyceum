@@ -311,8 +311,8 @@ def _export_pack_internal(
     for title in titles:
         src = graph.skills[title]
         kept_notes: list[str] = []
-        if include_notes and not flat:
-            notes_out = out_dir / "Notes"
+        if include_notes:
+            notes_out = out_dir if flat else (out_dir / "Notes")
             for raw_n in src.notes:
                 ntarget = extract_wikilink_target(raw_n)
                 stem = Path(ntarget).stem if "/" in ntarget else ntarget
@@ -321,7 +321,7 @@ def _export_pack_internal(
                     kept_notes.append(to_wikilink(npath.stem))
                     if npath.stem.lower() not in notes_seen:
                         notes_out.mkdir(parents=True, exist_ok=True)
-                        dest_n = notes_out / npath.name
+                        dest_n = notes_out / (f"note-{npath.name}" if flat else npath.name)
                         shutil.copy2(npath, dest_n)
                         exported_notes.append(str(dest_n))
                         notes_seen.add(npath.stem.lower())
@@ -490,6 +490,7 @@ def share_pack(
     policy: str | None = None,
     pack_name: str | None = None,
     include_prereqs: bool = True,
+    include_notes: bool = False,
     out_file: Path | None = None,
     gist: bool = False,
     public: bool = False,
@@ -569,7 +570,7 @@ def share_pack(
                 domain=domain,
                 pack_name=pack_name,
                 include_policies=True,
-                include_notes=False,
+                include_notes=include_notes,
                 include_prereqs=include_prereqs,
                 flat=True,
             )
@@ -607,6 +608,7 @@ def share_pack(
                 "url": url,
                 "public": public,
                 "skills": exp["skills"],
+                "notes": exp["notes"],
                 "import_command": f"lyceum import {url}",
                 "imessage_blurb": (
                     f"Sharing my Lyceum curriculum for {exp['name']}: {url}\n"
@@ -792,14 +794,14 @@ def _parse_single_or_bundled_md(text: str, *, fallback_name: str, config: VaultC
     return skills, policies
 
 
-def _load_pack_items(pack_dir: Path, config: VaultConfig) -> tuple[dict[str, Any], list[tuple[str, SkillCard]], list[tuple[str, Path]], list[Path]]:
+def _load_pack_items(pack_dir: Path, config: VaultConfig) -> tuple[dict[str, Any], list[tuple[str, SkillCard]], list[tuple[str, Path]], list[tuple[str, Path]]]:
     """Read both nested Repo packs and flat Gist packs uniformly via YAML frontmatter."""
     manifest_path = pack_dir / "pack.yaml"
     meta = parse_yaml_mapping(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
 
     skill_entries: list[tuple[str, SkillCard]] = []
     policy_entries: list[tuple[str, Path]] = []
-    note_paths: list[Path] = []
+    note_entries: list[tuple[str, Path]] = []
 
     # 1. Nested layout (Skills/, policies/pedagogy/, Notes/)
     skills_dir = pack_dir / "Skills"
@@ -810,7 +812,8 @@ def _load_pack_items(pack_dir: Path, config: VaultConfig) -> tuple[dict[str, Any
         for p in sorted(pol_dir.glob("*.md")):
             policy_entries.append((p.name, p))
     if notes_dir.is_dir():
-        note_paths.extend(sorted(notes_dir.glob("*.md")))
+        for n in sorted(notes_dir.glob("*.md")):
+            note_entries.append((n.name, n))
 
     scan_dirs = [skills_dir] if skills_dir.is_dir() else [pack_dir]
     for sdir in scan_dirs:
@@ -823,13 +826,16 @@ def _load_pack_items(pack_dir: Path, config: VaultConfig) -> tuple[dict[str, Any
                 pol_name = f"{fm.get('name') or md.stem.removeprefix('policy-')}.md"
                 policy_entries.append((pol_name, md))
                 continue
+            if md.name.startswith("note-") and fm.get("type") != "skill":
+                note_entries.append((md.name.removeprefix("note-"), md))
+                continue
             if fm.get("type") not in (None, "skill"):
                 continue
             card = SkillCard.from_file(md, config=config)
             if card:
                 skill_entries.append((md.name, card))
 
-    return meta, skill_entries, policy_entries, note_paths
+    return meta, skill_entries, policy_entries, note_entries
 
 
 def packs_manifest_path(config: VaultConfig) -> Path:
@@ -926,7 +932,7 @@ def import_pack(
     skill_entries: list[tuple[str, SkillCard]] = []
     policy_files: list[tuple[str, Path]] = []
     policy_texts: list[tuple[str, str]] = []
-    note_paths: list[Path] = []
+    note_entries: list[tuple[str, Path]] = []
 
     if remote_git is not None:
         cache_dir, commit_sha = _sync_git_cache(remote_git["clone_url"], branch=remote_git["branch"])
@@ -935,7 +941,7 @@ def import_pack(
         target_dir = (cache_dir / subdir) if subdir else cache_dir
         if not target_dir.is_dir():
             raise FileNotFoundError(f"Pack subfolder not found in repo: {subdir}")
-        meta, skill_entries, policy_files, note_paths = _load_pack_items(target_dir, config)
+        meta, skill_entries, policy_files, note_entries = _load_pack_items(target_dir, config)
         pack_name = str(meta.get("name") or target_dir.name)
     elif src_str.startswith(("http://", "https://")):
         req = urllib.request.Request(src_str, headers={"User-Agent": "LyceumCLI/0.1"})
@@ -953,7 +959,7 @@ def import_pack(
             skill_entries, policy_texts = _parse_single_or_bundled_md(raw_text, fallback_name=local_path.stem, config=config)
             pack_name = skill_entries[0][1].title if len(skill_entries) == 1 else local_path.stem
         else:
-            meta, skill_entries, policy_files, note_paths = _load_pack_items(local_path, config)
+            meta, skill_entries, policy_files, note_entries = _load_pack_items(local_path, config)
             pack_name = str(meta.get("name") or local_path.name)
 
     existing_graph = SkillGraph.load(config)
@@ -982,10 +988,10 @@ def import_pack(
             imported_policies.append(str(dest_pol))
 
     # Import optional shared reference notes without clobbering existing local notes
-    if note_paths:
+    if note_entries:
         config.notes_path.mkdir(parents=True, exist_ok=True)
-        for npath in note_paths:
-            dest_note = config.notes_path / npath.name
+        for nname, npath in note_entries:
+            dest_note = config.notes_path / nname
             if not dest_note.exists():
                 shutil.copy2(npath, dest_note)
                 imported_notes.append(str(dest_note))

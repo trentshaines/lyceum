@@ -854,12 +854,31 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
             self.assertIn("Confusing coin combinations", shared_text)
             self.assertNotIn("super secret personal scratch note", shared_text)
 
-            # 2. Flat-Gist export layout (00-README.md + flat files) imports cleanly
+            # 2. Flat-Gist export layout (00-README.md + flat files + bundled note-*.md) imports cleanly
+            (acfg.notes_path / "DP Intuition.md").write_text("# DP Intuition\n\nThink in DAGs.\n", encoding="utf-8")
+            dp_with_note = SkillGraph.load(acfg).skills["Dynamic Programming"]
+            dp_with_note.notes.append("[[DP Intuition]]")
+            dp_with_note.save()
             flat_dir = t / "flat-gist"
-            fexp = export_pack(SkillGraph.load(acfg), flat_dir, under="Competitive Programming", flat=True)
+            fexp = export_pack(
+                SkillGraph.load(acfg),
+                flat_dir,
+                under="Competitive Programming",
+                flat=True,
+                include_notes=True,
+            )
             self.assertTrue((flat_dir / "00-README.md").exists())
+            self.assertTrue((flat_dir / "note-DP Intuition.md").exists())
             self.assertIn("```mermaid", (flat_dir / "00-README.md").read_text(encoding="utf-8"))
             self.assertEqual(len(fexp["skills"]), 3)
+            self.assertEqual(len(fexp["notes"]), 1)
+
+            flat_friend = t / "FlatFriend"
+            init_vault(flat_friend, mode="new", install_skills=[])
+            ffcfg = VaultConfig.load(flat_friend)
+            fimp = import_pack(ffcfg, flat_dir)
+            self.assertEqual(len(fimp["notes"]), 1)
+            self.assertTrue((ffcfg.notes_path / "DP Intuition.md").exists())
 
             # 3. GitHub-style Git repo publish -> friend imports -> author pushes v2 -> friend runs sync-packs
             subprocess.run(["git", "init", "--bare", str(remote_bare)], check=True, capture_output=True)
