@@ -1,0 +1,9 @@
+{
+  "id": "lyceum",
+  "name": "Lyceum Skill Graph",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Interactive non-hierarchical Skill Graph and timeline viewer for Lyceum vaults (Learn & Review).",
+  "author": "Trent Haines",
+  "isDesktopOnly": false
+}

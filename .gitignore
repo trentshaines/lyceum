@@ -1,0 +1,24 @@
+# Local product strategy & private planning notes (never commit to public OSS repo)
+PRODUCT_NOTES.md
+.local/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Obsidian Plugin build artifacts
+node_modules/
+obsidian-plugin/main.js
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

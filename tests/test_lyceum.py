@@ -1,0 +1,947 @@
+"""Comprehensive test suite for Lyceum kernel, schedulers, renderers, policies, and CLI."""
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from lyceum.cli import main as cli_main
+from lyceum.context import build_context
+from lyceum.dag import SkillGraph
+from lyceum.frontmatter import render_markdown, split_frontmatter
+from lyceum.models import VaultConfig
+from lyceum.policies import resolve_policy
+from lyceum.render import (
+    MAP_END,
+    MAP_START,
+    render_canvas_dict,
+    render_mermaid_dag,
+    render_skill_ascii,
+)
+from lyceum.revlog import compute_stats, read_events, snapshot_at
+from lyceum.scan import scan_vault_notes
+from lyceum.schedule import build_due_queue, record_attempt
+from lyceum.vault_ops import (
+    create_skill,
+    export_pack,
+    import_pack,
+    init_vault,
+    log_entry,
+    merge_skills,
+    promote_subskill,
+    update_skill,
+)
+
+
+class TestFrontmatter(unittest.TestCase):
+    def test_lossless_roundtrip_preserves_body_and_subskills(self) -> None:
+        raw = (
+            "---\n"
+            "type: skill\n"
+            "domain: ML Systems\n"
+            "mastery: 2\n"
+            "grounding: strict\n"
+            "depends_on:\n"
+            '  - "[[Attention Mechanism]]"\n'
+            "related:\n"
+            '  - "[[Hardware Memory]]"\n'
+            "subskills:\n"
+            '  - name: "O(n^2) decoding"\n'
+            "    level: 4\n"
+            "    checks: 2\n"
+            "    unprompted: true\n"
+            "custom_user_key: keep-me\n"
+            "---\n\n"
+            "# Skill: KV Cache\n\n"
+            "Custom user prose with **math** $O(n^2)$.\n"
+        )
+        fm, body = split_frontmatter(raw)
+        self.assertEqual(fm["domain"], "ML Systems")
+        self.assertEqual(fm["grounding"], "strict")
+        self.assertEqual(fm["related"], ["[[Hardware Memory]]"])
+        self.assertEqual(fm["custom_user_key"], "keep-me")
+
+        rerendered = render_markdown(fm, body)
+        fm2, body2 = split_frontmatter(rerendered)
+        self.assertEqual(body2, body)
+        self.assertEqual(fm2["custom_user_key"], "keep-me")
+        self.assertEqual(fm2["subskills"], fm["subskills"])
+
+
+class TestVaultLifecycle(unittest.TestCase):
+    def test_init_new_with_example_canvas_and_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "MyVault"
+            res = init_vault(root, mode="new", with_example=True, install_skills=["all"], vendor_script=True)
+            self.assertEqual(res["notes_dir"], "Notes")
+            self.assertTrue((root / "Learning" / "Config.md").exists())
+            self.assertTrue((root / "Learning" / "Study Map.md").exists())
+            self.assertTrue((root / "Learning" / "Study Map.canvas").exists())
+            self.assertTrue((root / "Learning" / "Learner Profile.md").exists())
+            self.assertTrue((root / "Learning" / "policies" / "pedagogy" / "lyceum-default.md").exists())
+            self.assertTrue((root / "Learning" / "policies" / "pedagogy" / "jane-street-socratic.md").exists())
+            self.assertTrue((root / "Learning" / "policies" / "pedagogy" / "anki-recall.md").exists())
+            self.assertTrue((root / "Learning" / "scripts" / "lyceum_cli.py").exists())
+            for skill_name in ("lyceum-shape", "lyceum-learn", "lyceum-review"):
+                self.assertTrue((root / ".claude" / "skills" / skill_name / "SKILL.md").exists())
+                self.assertTrue((root / ".agent" / "skills" / skill_name / "SKILL.md").exists())
+            self.assertTrue((root / ".obsidian" / "graph.json").exists())
+
+            cfg = VaultConfig.load(root)
+            self.assertEqual(cfg.schema_version, 1)
+            cfg_md = (root / "Learning" / "Config.md").read_text(encoding="utf-8")
+            self.assertNotIn("skills_dir:", cfg_md)  # derived automatically, zero boilerplate
+            self.assertNotIn("roadmaps_dir:", cfg_md)
+            graph = SkillGraph.load(cfg)
+            self.assertEqual(graph.lint(), [])
+            self.assertFalse(graph.is_ready("KV Cache"))
+            self.assertEqual(graph.blocking_prereqs("KV Cache"), ["Attention Mechanism"])
+
+            canvas = json.loads((root / "Learning" / "Study Map.canvas").read_text(encoding="utf-8"))
+            file_nodes = [n for n in canvas["nodes"] if n["type"] == "file"]
+            self.assertEqual(len(file_nodes), 2)
+            self.assertEqual(len(canvas["edges"]), 1)
+
+    def test_init_existing_preserves_zettelkasten_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Vault"
+            notes = root / "Zettelkasten" / "Notes"
+            notes.mkdir(parents=True)
+            sample_note = notes / "Transformer Architecture.md"
+            original_content = "# Transformer Architecture\n\nMy sacred evergreen note.\n"
+            sample_note.write_text(original_content, encoding="utf-8")
+
+            (root / ".obsidian").mkdir(parents=True, exist_ok=True)
+            (root / ".obsidian" / "core-plugins.json").write_text('{"sync": true, "canvas": true}', encoding="utf-8")
+            (root / ".obsidian" / "community-plugins.json").write_text('["dataview"]', encoding="utf-8")
+
+            res = init_vault(root, mode="existing", install_skills=["claude"])
+            self.assertEqual(res["notes_dir"], "Zettelkasten/Notes")
+            self.assertEqual(sample_note.read_text(encoding="utf-8"), original_content)
+            self.assertTrue(any(w["code"] == "obsidian_sync_check_other_types" for w in res["warnings"]))
+            self.assertTrue((root / ".obsidian" / "plugins" / "lyceum" / "main.js").exists())
+            comm_plugins = json.loads((root / ".obsidian" / "community-plugins.json").read_text(encoding="utf-8"))
+            self.assertIn("dataview", comm_plugins)
+            self.assertIn("lyceum", comm_plugins)
+            self.assertTrue(any(c["id"] == "obsidian_plugin" and c["status"] == "ok" for c in res["setup_checklist"]))
+
+            cfg = VaultConfig.load(root)
+            create_skill(
+                cfg,
+                "Attention",
+                domain="ML",
+                notes=["Transformer Architecture"],
+                sources=["https://arxiv.org/abs/1706.03762"],
+                grounding="strict",
+                subskills=["QKV math", "Causal mask"],
+            )
+            graph = SkillGraph.load(cfg)
+            self.assertEqual(graph.lint(), [])
+
+            # Stateless context packet pulls linked evergreen note, policy, and profile
+            ctx = build_context(graph, "Attention")
+            self.assertEqual(ctx["skill"]["grounding"], "strict")
+            self.assertEqual(len(ctx["linked_notes"]), 1)
+            self.assertIn("sacred evergreen note", ctx["linked_notes"][0]["content"])
+            self.assertIn("Lyceum Default", ctx["pedagogy_instructions"])
+            self.assertIn("Learner Profile", ctx["learner_profile"])
+
+            # Mode override & --brief compactness
+            ctx_rev_brief = build_context(graph, "Attention", mode="review", brief=True)
+            self.assertEqual(ctx_rev_brief["policy"]["learning_policy"], "anki-recall")
+            self.assertNotIn("pedagogy_instructions", ctx_rev_brief)
+            self.assertNotIn("learner_profile", ctx_rev_brief)
+            self.assertNotIn("content", ctx_rev_brief["linked_notes"][0])
+            self.assertLess(len(json.dumps(ctx_rev_brief)), len(json.dumps(ctx)) // 2)
+
+            # Atomic update & log via CLI
+            for argv in (
+                [
+                    "--vault", str(root), "--json", "update", "Attention",
+                    "--priority", "high",
+                    "--deadline", "2027-02-01",
+                    "--add-subskill", "FlashAttention tiling",
+                    "--remove-subskill", "Causal mask",
+                    "--goal", "Derive scaled dot-product and tiling memory math.",
+                ],
+                ["--vault", str(root), "--json", "log", "Attention", "Forgot 1/sqrt(d_k) variance proof", "--today", "2026-12-26"],
+                ["--vault", str(root), "--json", "log", "Attention", "Confusing softmax axis", "--pitfall"],
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(cli_main(argv), 0)
+                json.loads(buf.getvalue())
+
+            updated = SkillGraph.load(cfg).skills["Attention"]
+            self.assertEqual(updated.priority, "high")
+            self.assertEqual(updated.deadline, dt.date(2027, 2, 1))
+            self.assertEqual([s.name for s in updated.subskills], ["QKV math", "FlashAttention tiling"])
+            self.assertIn("Derive scaled dot-product", updated.body)
+            self.assertIn("**2026-12-26:** Forgot 1/sqrt(d_k) variance proof", updated.body)
+            self.assertIn("- Confusing softmax axis", updated.body)
+            self.assertNotIn("*(Curated misconceptions", updated.body)
+
+            # Clear deadline atomically
+            update_skill(SkillGraph.load(cfg), "Attention", deadline="none")
+            self.assertIsNone(SkillGraph.load(cfg).skills["Attention"].deadline)
+
+
+class TestSchedulersRevlogAndFire(unittest.TestCase):
+    def test_earned_levels_policy_knobs_and_revlog(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_vault(root, mode="new", install_skills=[])
+            cfg = VaultConfig.load(root)
+            card = create_skill(cfg, "Options", domain="Quant", subskills=["Put-Call Parity", "Greeks"])
+            today = dt.date(2026, 12, 26)
+
+            pol = resolve_policy(cfg, card)
+            self.assertEqual(pol.learning_policy, "lyceum-default")
+            self.assertEqual(pol.best_for_levels, [0, 5])
+            self.assertEqual(pol.default_record_kind, "check")
+            self.assertEqual(pol.params["devils_advocate"], "occasional")
+            self.assertEqual(cfg.checks_to_advance, 2)
+            self.assertTrue(cfg.require_unprompted)
+
+            # Original faithful Jane Street policy also resolves cleanly
+            js_card = create_skill(cfg, "OrigJS", domain="General", learn_policy="jane-street-socratic")
+            js_pol = resolve_policy(cfg, js_card)
+            self.assertEqual(js_pol.learning_policy, "jane-street-socratic")
+            self.assertIn("Jane Street Socratic (Original)", js_pol.pedagogy_body)
+
+            # Verify another pedagogy has clean policy-local params (no leaked Jane Street fields)
+            anki_card = create_skill(cfg, "Vocab", domain="General", learn_policy="anki-recall", review_policy="anki-recall")
+            anki_pol = resolve_policy(cfg, anki_card)
+            self.assertEqual(anki_pol.default_record_kind, "review")
+            self.assertEqual(anki_pol.best_for_levels, [2, 5])
+            self.assertTrue(anki_pol.params["vary_wording"])
+            self.assertNotIn("devils_advocate", anki_pol.params)
+
+            # Diagnostic placement at 3/5
+            r0 = record_attempt(card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", set_level=3)
+            self.assertEqual(r0.new_level, 3)
+
+            # Two prompted checks should NOT advance
+            record_attempt(card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=False)
+            r_prompted = record_attempt(
+                card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=False
+            )
+            self.assertEqual(r_prompted.new_level, 3)
+
+            # Unprompted check advances to 4/5
+            r_prom = record_attempt(card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=True)
+            self.assertEqual(r_prom.new_level, 4)
+            self.assertLess(card.mastery, 4)  # Greeks still 0
+
+            # Level 5 requires --edge-case
+            record_attempt(card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=True)
+            r_no_edge = record_attempt(
+                card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=True, edge_case=False
+            )
+            self.assertEqual(r_no_edge.new_level, 4)
+            r_edge = record_attempt(
+                card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=True, edge_case=True
+            )
+            self.assertEqual(r_edge.new_level, 5)
+
+            # Failing a spaced review drops level by 1
+            r_fail = record_attempt(
+                card, cfg, passed=False, today=today + dt.timedelta(days=5), subskill_name="Put-Call Parity", is_review=True
+            )
+            self.assertEqual(r_fail.new_level, 4)
+            self.assertEqual(r_fail.review_interval, 1)
+
+            # Verify append-only revlog + stats
+            events = read_events(cfg.revlog_path, skill="Options")
+            self.assertEqual(len(events), 8)
+            stats = compute_stats(cfg.revlog_path, today=today + dt.timedelta(days=5))
+            self.assertEqual(stats["total_scored"], 7)
+            self.assertEqual(stats["streak_days"], 1)
+            self.assertEqual(stats["hardest_skills"][0]["skill"], "Options")
+
+    def test_learn_review_lifecycle_and_learn_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_vault(root, mode="new", install_skills=[])
+            cfg = VaultConfig.load(root)
+            today = dt.date(2026, 12, 26)
+
+            # Closed loop: Learn (lyceum-default) -> Retain (anki-recall) -> Repair (lyceum-default on miss)
+            loop_card = create_skill(cfg, "LoopSkill", domain="CS", subskills=["Core"], target_level=4)
+            self.assertEqual(loop_card.active_policy, "lyceum-default")
+            self.assertEqual(loop_card.active_phase, "learn")
+            record_attempt(loop_card, cfg, passed=True, today=today, subskill_name="Core", set_level=4)
+            self.assertEqual(loop_card.active_policy, "anki-recall")
+            self.assertEqual(loop_card.active_phase, "review")
+            record_attempt(
+                loop_card, cfg, passed=False, today=today + dt.timedelta(days=2), subskill_name="Core", is_review=True
+            )
+            self.assertEqual(loop_card.mastery, 3)
+            self.assertEqual(loop_card.active_policy, "lyceum-default")
+            self.assertEqual(loop_card.active_phase, "learn")
+
+            # Learn-only mode (review_policy: none): clears next_review once mastered & skips sv due
+            learn_only = create_skill(
+                cfg, "OneOff", domain="CS", subskills=["Core"], target_level=4, review_policy="none"
+            )
+            record_attempt(learn_only, cfg, passed=True, today=today, subskill_name="Core", set_level=4)
+            learn_only.save()
+            self.assertEqual(learn_only.active_phase, "complete")
+            self.assertIsNone(learn_only.next_review)
+            q_future = build_due_queue(SkillGraph.load(cfg), today=today + dt.timedelta(days=30))
+            self.assertNotIn("OneOff", [r["title"] for r in q_future["reviews_due"]])
+
+    def test_timeline_snapshot_tracks_learn_and_review_over_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_vault(root, mode="new", install_skills=[])
+            cfg = VaultConfig.load(root)
+
+            a = create_skill(cfg, "Attention", domain="ML", subskills=["QKV"], target_level=4)
+            a.created = dt.date(2026, 12, 1)
+            a.save()
+
+            b = create_skill(cfg, "KV Cache", domain="ML", depends_on=["Attention"], subskills=["Mem"], target_level=4)
+            b.created = dt.date(2026, 12, 10)
+            b.save()
+
+            # Dec 1: Attention placed at 2 (learn)
+            record_attempt(a, cfg, passed=True, today=dt.date(2026, 12, 1), subskill_name="QKV", set_level=2)
+            a.save()
+            # Dec 5: Attention reaches 4 (transitions to review phase)
+            record_attempt(a, cfg, passed=True, today=dt.date(2026, 12, 5), subskill_name="QKV", set_level=4)
+            a.save()
+            # Dec 12: Attention fails spaced review -> drops back to 3 (learn phase); KV Cache starts at 1
+            record_attempt(a, cfg, passed=False, today=dt.date(2026, 12, 12), subskill_name="QKV", is_review=True)
+            a.save()
+            record_attempt(b, cfg, passed=True, today=dt.date(2026, 12, 12), subskill_name="Mem", set_level=1)
+            b.save()
+
+            graph = SkillGraph.load(cfg)
+
+            snap_dec2 = snapshot_at(graph, cfg.revlog_path, as_of=dt.date(2026, 12, 2))
+            self.assertEqual([n["id"] for n in snap_dec2["nodes"]], ["Attention"])
+            self.assertEqual(snap_dec2["nodes"][0]["mastery"], 2)
+            self.assertEqual(snap_dec2["nodes"][0]["phase"], "learn")
+
+            snap_dec6 = snapshot_at(graph, cfg.revlog_path, as_of=dt.date(2026, 12, 6))
+            self.assertEqual(snap_dec6["nodes"][0]["mastery"], 4)
+            self.assertEqual(snap_dec6["nodes"][0]["phase"], "review")
+
+            snap_dec12 = snapshot_at(graph, cfg.revlog_path, as_of=dt.date(2026, 12, 12))
+            by_id = {n["id"]: n for n in snap_dec12["nodes"]}
+            self.assertEqual(set(by_id), {"Attention", "KV Cache"})
+            self.assertEqual(by_id["Attention"]["mastery"], 3)
+            self.assertEqual(by_id["Attention"]["phase"], "learn")
+            self.assertEqual(by_id["KV Cache"]["mastery"], 1)
+            self.assertEqual(len(snap_dec12["edges"]), 1)
+
+            # Verify CLI timeline --json
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli_main(["--vault", str(root), "--json", "timeline", "--as-of", "2026-12-06"]), 0)
+            cli_snap = json.loads(buf.getvalue())
+            self.assertEqual(cli_snap["node_count"], 1)
+            self.assertEqual(cli_snap["nodes"][0]["mastery"], 4)
+
+    def test_maintain_priority_and_scan_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_vault(root, mode="new", install_skills=[])
+            cfg = VaultConfig.load(root)
+            today = dt.date(2026, 12, 26)
+
+            # Seed sample evergreen notes with tags, MOC, and backlinks
+            (cfg.notes_path / "ML MOC.md").write_text(
+                "---\ntype: moc\ntags: [ml, moc]\n---\n# ML\n- [[Backprop]]\n- [[Gradient Descent]]\n",
+                encoding="utf-8",
+            )
+            (cfg.notes_path / "Backprop.md").write_text(
+                "---\ntype: note\ntags: [ml]\n---\n# Backprop\nUses [[Gradient Descent]] and chain rule. " + ("x" * 200),
+                encoding="utf-8",
+            )
+            (cfg.notes_path / "Gradient Descent.md").write_text(
+                "---\ntype: note\ntags: [ml, optimization]\n---\n# GD\nStep opposite the gradient. " + ("y" * 200),
+                encoding="utf-8",
+            )
+
+            # Maintain-only skill: excluded from ready_to_learn, included in reviews_due when due
+            maint = create_skill(
+                cfg,
+                "Backprop",
+                domain="ML",
+                priority="maintain",
+                notes=["Backprop"],
+                subskills=["Chain rule"],
+                target_level=4,
+            )
+            self.assertEqual(maint.active_phase, "maintain")
+            self.assertEqual(maint.active_policy, "anki-recall")
+            record_attempt(maint, cfg, passed=True, today=today, subskill_name="Chain rule", set_level=3)
+            maint.save()
+
+            graph = SkillGraph.load(cfg)
+            q_today = build_due_queue(graph, today=today)
+            self.assertNotIn("Backprop", [r["title"] for r in q_today["ready_to_learn"]])
+            q_tomorrow = build_due_queue(graph, today=today + dt.timedelta(days=2))
+            self.assertIn("Backprop", [r["title"] for r in q_tomorrow["reviews_due"]])
+
+            # Deterministic scan-notes --summary & --query
+            summary = scan_vault_notes(cfg, graph, summary=True, stale_days=0, today=today)
+            self.assertEqual(summary["total_notes"], 3)
+            self.assertEqual(summary["linked_notes_count"], 1)
+            self.assertEqual(summary["mocs"][0]["title"], "ML MOC")
+            self.assertEqual(summary["top_hubs"][0]["title"], "Gradient Descent")
+
+            queried = scan_vault_notes(cfg, graph, query="backprop", today=today)
+            self.assertEqual(queried["matched_count"], 1)
+            self.assertEqual(queried["notes"][0]["linked_skills"], ["Backprop"])
+
+    def test_arbitrary_depth_part_of_dag_and_umbrella_rollup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_vault(root, mode="new", install_skills=[])
+            cfg = VaultConfig.load(root)
+            today = dt.date(2026, 12, 26)
+
+            # 4-level multi-parent DAG: Math -> Probability -> Information Theory -> KL Divergence (+ ML Losses)
+            create_skill(cfg, "Mathematics", domain="Math")
+            create_skill(cfg, "ML Losses", domain="ML")
+            create_skill(cfg, "Probability", domain="Math", part_of=["Mathematics"])
+            create_skill(cfg, "Information Theory", domain="Math", part_of=["Probability"])
+            kl = create_skill(
+                cfg,
+                "KL Divergence",
+                domain="ML",
+                part_of=["Information Theory", "ML Losses"],
+                subskills=["Forward vs Reverse KL"],
+            )
+            record_attempt(kl, cfg, passed=True, today=today, subskill_name="Forward vs Reverse KL", set_level=4)
+            kl.save()
+
+            graph = SkillGraph.load(cfg)
+            self.assertEqual(graph.lint(), [])
+            self.assertTrue(graph.is_umbrella("Mathematics"))
+            self.assertTrue(graph.is_umbrella("Information Theory"))
+            self.assertFalse(graph.is_umbrella("KL Divergence"))
+            self.assertEqual(graph.effective_progress_pct("Mathematics"), 80)  # 4/5 = 80%
+            self.assertIn("KL Divergence", graph.descendants("Mathematics"))
+            self.assertIn("KL Divergence", graph.descendants("ML Losses"))
+
+            # Agent-pilled pointer map: neighborhood nodes include paths and higher part_of ancestors
+            ctx_kl = build_context(graph, "KL Divergence", mode="learn")
+            self.assertTrue(all("path" in n for n in ctx_kl["neighborhood"]["part_of"]))
+            anc_titles = {a["title"] for a in ctx_kl["neighborhood"]["ancestors"]}
+            self.assertIn("Probability", anc_titles)
+            self.assertIn("Mathematics", anc_titles)
+
+            # Pure umbrella nodes are skipped by lyceum due; --under scopes to any branch
+            q = build_due_queue(graph, today=today)
+            ready_titles = [r["title"] for r in q["ready_to_learn"]]
+            self.assertNotIn("Mathematics", ready_titles)
+            self.assertNotIn("Information Theory", ready_titles)
+
+            # Promote with --direction part wires part_of cleanly
+            sub_parent = create_skill(cfg, "Softmax", domain="ML", part_of=["ML Losses"], subskills=["Log-Sum-Exp", "Temperature"])
+            res = promote_subskill(SkillGraph.load(cfg), "Softmax", "Log-Sum-Exp", direction="part")
+            self.assertEqual(res["promoted_skill"], "Log-Sum-Exp")
+            g2 = SkillGraph.load(cfg)
+            self.assertEqual(g2.parents["Log-Sum-Exp"], ["Softmax"])
+
+            q_ml = build_due_queue(g2, today=today, under="ML Losses")
+            self.assertIn("Log-Sum-Exp", [r["title"] for r in q_ml["ready_to_learn"]])
+
+    def test_fsrs_fire_and_deadline_compression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_vault(root, mode="new", scheduler="fsrs", install_skills=[])
+            cfg = VaultConfig.load(root)
+            self.assertEqual(cfg.scheduler, "fsrs")
+
+            today = dt.date(2026, 12, 26)
+            prereq = create_skill(cfg, "Attention", domain="ML", subskills=["QKV"])
+            child = create_skill(
+                cfg,
+                "KV Cache",
+                domain="ML",
+                depends_on=["Attention"],
+                deadline="2027-01-05",
+                subskills=["Memory math"],
+            )
+
+            # Place prereq at 3/5 (sets initial FSRS stability & next_review)
+            record_attempt(prereq, cfg, passed=True, today=today, subskill_name="QKV", set_level=3)
+            prereq.save()
+            self.assertIsNotNone(prereq.stability)
+            prereq_due_before = prereq.next_review
+
+            # Pass child with FSRS 'easy' -> deadline (Jan 5) compresses interval <= Jan 3 AND FIRe refreshes prereq!
+            graph = SkillGraph.load(cfg)
+            child_card = graph.skills["KV Cache"]
+            out = record_attempt(
+                child_card,
+                cfg,
+                passed=True,
+                today=today,
+                subskill_name="Memory math",
+                rating="easy",
+                graph=graph,
+            )
+            child_card.save()
+
+            self.assertEqual(out.scheduler, "fsrs")
+            self.assertLessEqual(out.next_review, dt.date(2027, 1, 3))
+            self.assertEqual(len(out.implicit_updates), 1)
+            self.assertEqual(out.implicit_updates[0]["skill"], "Attention")
+
+            # Reload prereq from disk and confirm FIRe extended its next_review
+            refreshed = SkillGraph.load(cfg)
+            self.assertGreater(refreshed.skills["Attention"].next_review, prereq_due_before)
+
+            # Confirm FSRS stability drops on lapse ('again')
+            s_before = child_card.stability
+            out_fail = record_attempt(
+                child_card,
+                cfg,
+                passed=False,
+                today=today + dt.timedelta(days=2),
+                subskill_name="Memory math",
+                rating="again",
+            )
+            self.assertLess(child_card.stability, s_before)
+            self.assertEqual(out_fail.rating, "again")
+
+
+class TestGraphRefactoringAndPacks(unittest.TestCase):
+    def test_cycle_detection_and_related_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_vault(root, mode="new", install_skills=[])
+            cfg = VaultConfig.load(root)
+            create_skill(cfg, "A", domain="Math", depends_on=["B"])
+            create_skill(cfg, "B", domain="Math", depends_on=["A"])
+            create_skill(cfg, "C", domain="Philosophy", related=["A"])
+
+            graph = SkillGraph.load(cfg)
+            self.assertTrue(len(graph.find_cycles()) >= 1)
+            self.assertIn("A", graph.related_skills["C"])
+            self.assertIn("C", graph.related_skills["A"])
+
+            mermaid = render_mermaid_dag(graph)
+            self.assertIn("-.-", mermaid)
+            canvas = render_canvas_dict(graph)
+            self.assertTrue(any(e.get("label") == "related" for e in canvas["edges"]))
+
+    def test_promote_merge_and_procedural_export_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "AuthorVault"
+            init_vault(root, mode="new", install_skills=[])
+            cfg = VaultConfig.load(root)
+
+            base = create_skill(
+                cfg,
+                "KV Cache",
+                domain="ML Systems",
+                sources=["https://arxiv.org/abs/1706.03762", "Files/private.pdf"],
+                subskills=["Memory math", "GQA tradeoffs"],
+                priority="high",
+            )
+            record_attempt(base, cfg, passed=True, today=dt.date(2026, 12, 26), subskill_name="Memory math", set_level=4)
+            base.body = base.body.replace(
+                "<!-- tutor:log:end -->",
+                "- **2026-12-26:** Private misconception.\n<!-- tutor:log:end -->",
+            )
+            base.save()
+
+            # Promote "GQA tradeoffs" into its own child Skill Card
+            graph = SkillGraph.load(cfg)
+            pres = promote_subskill(graph, "KV Cache", "GQA tradeoffs", direction="child")
+            self.assertEqual(pres["promoted_skill"], "GQA tradeoffs")
+
+            # Add a downstream skill depending on GQA tradeoffs, then test merging GQA tradeoffs back into KV Cache
+            create_skill(cfg, "PagedAttention", domain="ML Systems", depends_on=["GQA tradeoffs"])
+            graph2 = SkillGraph.load(cfg)
+            self.assertEqual(graph2.prereqs["PagedAttention"], ["GQA tradeoffs"])
+
+            mres = merge_skills(graph2, "GQA tradeoffs", "KV Cache")
+            self.assertIn("PagedAttention", mres["rewired_skills"])
+            graph3 = SkillGraph.load(cfg)
+            self.assertNotIn("GQA tradeoffs", graph3.skills)
+            self.assertEqual(graph3.prereqs["PagedAttention"], ["KV Cache"])
+
+            # Export procedural Learning Pack (progress + private misconceptions + local files stripped)
+            pack_dir = Path(tmp) / "SharedPack"
+            exp = export_pack(graph3, pack_dir, domain="ML Systems")
+            self.assertEqual(set(exp["skills"]), {"KV Cache", "PagedAttention"})
+
+            # Import into friend's vault
+            friend_vault = Path(tmp) / "FriendVault"
+            init_vault(friend_vault, mode="new", install_skills=[])
+            friend_cfg = VaultConfig.load(friend_vault)
+            imp = import_pack(friend_cfg, pack_dir)
+            self.assertEqual(len(imp["imported"]), 2)
+
+            friend_graph = SkillGraph.load(friend_cfg)
+            friend_kv = friend_graph.skills["KV Cache"]
+            self.assertEqual(friend_kv.mastery, 0)
+            self.assertIsNone(friend_kv.last_tested)
+            self.assertNotIn("Private misconception", friend_kv.body)
+            self.assertEqual(friend_kv.sources, ["https://arxiv.org/abs/1706.03762"])
+
+            # Verify CLI endpoints (--json & --vault work both BEFORE and AFTER subcommand)
+            study_map = friend_cfg.study_map_path
+            study_map.write_text(
+                study_map.read_text(encoding="utf-8") + "\n## My Personal Note\nKeep me!\n",
+                encoding="utf-8",
+            )
+            for argv in (
+                ["--vault", str(friend_vault), "--json", "map"],
+                ["context", "KV Cache", "--vault", str(friend_vault), "--json"],
+                ["--vault", str(friend_vault), "due", "--today", "2026-12-26", "--json"],
+                ["stats", "--json", "--vault", str(friend_vault)],
+                ["--json", "policies", "--vault", str(friend_vault)],
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(argv)
+                self.assertEqual(rc, 0, f"CLI failed for {argv}")
+                json.loads(buf.getvalue())
+
+            updated_text = study_map.read_text(encoding="utf-8")
+            self.assertIn("Keep me!", updated_text)
+            self.assertIn(MAP_START, updated_text)
+            self.assertIn(MAP_END, updated_text)
+            self.assertIn("Skill: KV Cache", render_skill_ascii(friend_kv))
+
+    def test_rich_pack_export_policies_notes_and_nondestructive_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            author = Path(tmp) / "Author"
+            friend = Path(tmp) / "Friend"
+            init_vault(author, mode="new", install_skills=[])
+            init_vault(friend, mode="new", install_skills=[])
+            acfg = VaultConfig.load(author)
+            fcfg = VaultConfig.load(friend)
+
+            # Author creates custom pedagogy policy + evergreen note + skill with Common Pitfalls
+            (acfg.policies_path / "pedagogy" / "proof-drill.md").write_text(
+                "---\npolicy_type: pedagogy\nname: proof-drill\n---\n# Proof Drill\n",
+                encoding="utf-8",
+            )
+            (acfg.notes_path / "SVD Intuition.md").write_text("# SVD Intuition\n\nRotate, scale, rotate.\n", encoding="utf-8")
+            sk = create_skill(
+                acfg,
+                "SVD",
+                domain="Linear Algebra",
+                notes=["SVD Intuition"],
+                sources=["https://example.org/svd"],
+                learn_policy="proof-drill",
+                review_policy="none",
+                subskills=["Geometric picture"],
+            )
+            sk.body = sk.body.replace(
+                "*(Curated misconceptions & traps worth probing — preserved when sharing.)*",
+                "- Confusing U and V^T order",
+            )
+            sk.save()
+
+            # Export v1 pack with policies + notes
+            pack_v1 = Path(tmp) / "PackV1"
+            exp1 = export_pack(SkillGraph.load(acfg), pack_v1, seeds=["SVD"], include_policies=True, include_notes=True)
+            self.assertEqual(len(exp1["policies"]), 1)
+            self.assertEqual(len(exp1["notes"]), 1)
+
+            # Friend imports v1 and earns level 3 on "Geometric picture"
+            imp1 = import_pack(fcfg, pack_v1)
+            self.assertEqual(len(imp1["policies"]), 1)
+            self.assertEqual(len(imp1["notes"]), 1)
+            self.assertTrue((fcfg.policies_path / "pedagogy" / "proof-drill.md").exists())
+            self.assertTrue((fcfg.notes_path / "SVD Intuition.md").exists())
+
+            fgraph = SkillGraph.load(fcfg)
+            fsvd = fgraph.skills["SVD"]
+            self.assertIn("Confusing U and V^T order", fsvd.body)
+            record_attempt(fsvd, fcfg, passed=True, today=dt.date(2026, 12, 26), subskill_name="Geometric picture", set_level=3)
+            fsvd.save()
+
+            # Author updates curriculum (adds a second subskill + new source) and re-exports v2
+            sk_refreshed = SkillGraph.load(acfg).skills["SVD"]
+            sk_refreshed.subskills.append(type(sk_refreshed.subskills[0])(name="Low-rank approximation"))
+            sk_refreshed.sources.append("https://example.org/eckart-young")
+            sk_refreshed.save()
+            pack_v2 = Path(tmp) / "PackV2"
+            export_pack(SkillGraph.load(acfg), pack_v2, seeds=["SVD"])
+
+            # Friend merges v2 -> gets new subskill & source WITHOUT losing level 3 on "Geometric picture"!
+            imp2 = import_pack(fcfg, pack_v2, merge=True)
+            self.assertEqual(len(imp2["merged"]), 1)
+            fsvd_after = SkillGraph.load(fcfg).skills["SVD"]
+            sub_map = {s.name: s.level for s in fsvd_after.subskills}
+            self.assertEqual(sub_map["Geometric picture"], 3)
+            self.assertEqual(sub_map["Low-rank approximation"], 0)
+            self.assertIn("https://example.org/eckart-young", fsvd_after.sources)
+
+    def test_write_guards_changelog_and_curation_lint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_vault(root, mode="new", install_skills=[])
+            cfg = VaultConfig.load(root)
+
+            a = create_skill(cfg, "Probability", domain="ML Foundations", reason="Seed math foundation")
+            b = create_skill(cfg, "Information Theory", domain="ml foundations", depends_on=["Probability"], part_of=["Probability"])
+            # Case-insensitive domain normalization reuses canonical domain spelling
+            self.assertEqual(b.domain, "ML Foundations")
+
+            # Fail-fast cycle guard rejects adding Probability depends_on Information Theory
+            with self.assertRaises(ValueError) as ctx_cyc:
+                update_skill(SkillGraph.load(cfg), "Probability", add_deps=["Information Theory"])
+            self.assertIn("cycle", str(ctx_cyc.exception).lower())
+
+            # Fail-fast cycle guard rejects adding Probability part_of Information Theory
+            with self.assertRaises(ValueError) as ctx_pcyc:
+                update_skill(SkillGraph.load(cfg), "Probability", add_parents=["Information Theory"])
+            self.assertIn("cycle", str(ctx_pcyc.exception).lower())
+
+            # Fail-fast typo guard rejects nonexistent target with close-match suggestion
+            with self.assertRaises(ValueError) as ctx_typo:
+                update_skill(SkillGraph.load(cfg), "Information Theory", add_deps=["Probabilty"])
+            self.assertIn("Probability", str(ctx_typo.exception))
+
+            # Valid update with --reason appends to Learning/Changelog.md (not events.jsonl)
+            create_skill(
+                cfg,
+                "KL Divergence",
+                domain="ML Foundations",
+                depends_on=["Probability", "Information Theory"],
+                subskills=[f"Check {i}" for i in range(8)],
+            )
+            update_skill(
+                SkillGraph.load(cfg),
+                "KL Divergence",
+                add_parents=["Information Theory"],
+                reason="Belongs under Information Theory umbrella",
+            )
+            changelog = (cfg.vault_root / cfg.learning_dir / "Changelog.md").read_text(encoding="utf-8")
+            self.assertIn("Seed math foundation", changelog)
+            self.assertIn("Belongs under Information Theory umbrella", changelog)
+            self.assertEqual(read_events(cfg.revlog_path), [])
+
+            # Curation-hygiene lint detects >7 subskills bloat & redundant transitive prerequisite
+            issues = SkillGraph.load(cfg).lint()
+            messages = [i.message for i in issues]
+            self.assertTrue(any(">7" in m for m in messages), messages)
+            self.assertTrue(any("Redundant transitive prerequisite" in m for m in messages), messages)
+
+    def test_global_default_vault_and_inline_local_sources(self) -> None:
+        import os
+        from lyceum.cli import _find_vault_root
+        from lyceum.vault_ops import _install_agent_skills, save_global_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "MyVault"
+            outside_repo = Path(tmp) / "learning-pt"
+            fake_home = Path(tmp) / "fake_home"
+            gcfg_file = Path(tmp) / "global_config.json"
+            outside_repo.mkdir()
+            fake_home.mkdir()
+
+            init_vault(root, mode="new", install_skills=[])
+            cfg = VaultConfig.load(root)
+
+            # Local Markdown source note + external URL source
+            (cfg.notes_path / "GRPO Paper Clip.md").write_text(
+                "# DeepSeekMath GRPO\n\nSection 4.1 drops the value critic via group normalization.\n",
+                encoding="utf-8",
+            )
+            create_skill(
+                cfg,
+                "GRPO",
+                domain="Post-Training",
+                sources=["[[GRPO Paper Clip]]", "https://arxiv.org/abs/2402.03300"],
+                grounding="strict",
+                subskills=["Group relative advantage (Section 4.1)"],
+            )
+
+            ctx = build_context(SkillGraph.load(cfg), "GRPO", mode="learn")
+            src_by_kind = {s["kind"]: s for s in ctx["loaded_sources"]}
+            self.assertIn("text", src_by_kind)
+            self.assertIn("drops the value critic", src_by_kind["text"]["content"])
+            self.assertIn("url", src_by_kind)
+            self.assertIn("sandbox_dir", ctx)
+
+            # Global default vault resolves cleanly even when CWD is an unrelated coding repo
+            old_env = os.environ.get("LYCEUM_CONFIG")
+            old_cwd = Path.cwd()
+            try:
+                os.environ["LYCEUM_CONFIG"] = str(gcfg_file)
+                save_global_config({"default_vault": str(root), "sandbox_dir": str(Path(tmp) / "sb")})
+                os.chdir(outside_repo)
+                self.assertEqual(_find_vault_root(None), root.resolve())
+            finally:
+                os.chdir(old_cwd)
+                if old_env is None:
+                    os.environ.pop("LYCEUM_CONFIG", None)
+                else:
+                    os.environ["LYCEUM_CONFIG"] = old_env
+
+            # Global skill install writes to both ~/.claude/skills and ~/.gemini/config/skills
+            installed = _install_agent_skills(root, ["global"], home_dir=fake_home)
+            self.assertTrue((fake_home / ".claude" / "skills" / "lyceum-learn" / "SKILL.md").exists())
+            self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "lyceum-learn" / "SKILL.md").exists())
+            self.assertGreaterEqual(len(installed), 6)
+
+    def test_stage1_sharing_single_file_flat_gist_and_git_sync_packs(self) -> None:
+        import os
+        import subprocess
+        from lyceum.models import Subskill
+        from lyceum.packs import load_subscribed_packs, share_pack, sync_packs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            author = t / "Author"
+            friend = t / "Friend"
+            cache = t / "cache"
+            remote_bare = t / "cph-pack.git"
+            work_repo = t / "cph-work"
+
+            init_vault(author, mode="new", install_skills=[])
+            init_vault(friend, mode="new", install_skills=[])
+            acfg = VaultConfig.load(author)
+            fcfg = VaultConfig.load(friend)
+
+            # Author builds a CPH branch with Study Guide, Common Pitfalls, AND private Working Notes
+            create_skill(acfg, "Competitive Programming", domain="CP")
+            dp = create_skill(
+                acfg,
+                "Dynamic Programming",
+                domain="CP",
+                part_of=["Competitive Programming"],
+                sources=["https://cses.fi/book/book.pdf"],
+                grounding="guided",
+                subskills=["State transitions", "Knapsack"],
+                goal="Solve standard DP problems cold.",
+            )
+            dp.body = (
+                dp.body.replace(
+                    "## Common Pitfalls",
+                    "## Study Guide\nDraw the state transition DAG by hand before coding.\n\n## Common Pitfalls",
+                )
+                .replace(
+                    "*(Curated misconceptions & traps worth probing — preserved when sharing.)*",
+                    "- Confusing coin combinations order vs unordered loops",
+                )
+                + "My super secret personal scratch note that must NEVER leak.\n"
+            )
+            dp.save()
+            create_skill(
+                acfg,
+                "Bitmask DP",
+                domain="CP",
+                part_of=["Competitive Programming"],
+                depends_on=["Dynamic Programming"],
+                subskills=["Subset iteration"],
+            )
+
+            # 1. Single-file share strips private Working Notes, keeps Study Guide & Common Pitfalls, imports cleanly
+            share_md = t / "bitmask-share.md"
+            sres = share_pack(SkillGraph.load(acfg), seeds=["Bitmask DP"], out_file=share_md)
+            self.assertEqual(set(sres["skills"]), {"Dynamic Programming", "Bitmask DP"})
+            shared_text = share_md.read_text(encoding="utf-8")
+            self.assertIn("Draw the state transition DAG", shared_text)
+            self.assertIn("Confusing coin combinations", shared_text)
+            self.assertNotIn("super secret personal scratch note", shared_text)
+
+            # 2. Flat-Gist export layout (00-README.md + flat files) imports cleanly
+            flat_dir = t / "flat-gist"
+            fexp = export_pack(SkillGraph.load(acfg), flat_dir, under="Competitive Programming", flat=True)
+            self.assertTrue((flat_dir / "00-README.md").exists())
+            self.assertIn("```mermaid", (flat_dir / "00-README.md").read_text(encoding="utf-8"))
+            self.assertEqual(len(fexp["skills"]), 3)
+
+            # 3. GitHub-style Git repo publish -> friend imports -> author pushes v2 -> friend runs sync-packs
+            subprocess.run(["git", "init", "--bare", str(remote_bare)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(remote_bare), str(work_repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_repo), "config", "user.email", "test@lyceum.dev"], check=True)
+            subprocess.run(["git", "-C", str(work_repo), "config", "user.name", "Lyceum Test"], check=True)
+
+            export_pack(SkillGraph.load(acfg), work_repo, under="Competitive Programming", pack_name="CPH")
+            self.assertTrue((work_repo / "README.md").exists())
+            subprocess.run(["git", "-C", str(work_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(work_repo), "commit", "-m", "v1"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_repo), "push", "origin", "HEAD"], check=True, capture_output=True)
+
+            old_cache = os.environ.get("LYCEUM_CACHE")
+            try:
+                os.environ["LYCEUM_CACHE"] = str(cache)
+                imp = import_pack(fcfg, f"file://{remote_bare}")
+                self.assertEqual(len(imp["imported"]), 3)
+                # Zero .git inside friend's Obsidian vault!
+                self.assertFalse((friend / ".git").exists())
+                self.assertFalse((friend / "Learning" / ".git").exists())
+                self.assertEqual(len(load_subscribed_packs(fcfg)), 1)
+
+                # Friend studies Dynamic Programming (earns level 3, adds personal note & working notes)
+                f_dp = SkillGraph.load(fcfg).skills["Dynamic Programming"]
+                record_attempt(f_dp, fcfg, passed=True, today=dt.date(2026, 12, 29), subskill_name="State transitions", set_level=3)
+                f_dp.notes.append("[[My Personal DP Note]]")
+                f_dp.body += "Friend private note must survive sync-packs.\n"
+                f_dp.save()
+
+                # Author pushes v2 with a new subskill + new pitfall + new skill "Tree DP"
+                a_dp = SkillGraph.load(acfg).skills["Dynamic Programming"]
+                a_dp.subskills.append(Subskill(name="LIS O(n log n)"))
+                a_dp.body = a_dp.body.replace(
+                    "- Confusing coin combinations order vs unordered loops",
+                    "- Confusing coin combinations order vs unordered loops\n- Forgetting base case for empty set",
+                )
+                a_dp.save()
+                create_skill(acfg, "Tree DP", domain="CP", part_of=["Competitive Programming"], depends_on=["Dynamic Programming"])
+                export_pack(SkillGraph.load(acfg), work_repo, under="Competitive Programming", pack_name="CPH")
+                subprocess.run(["git", "-C", str(work_repo), "add", "."], check=True)
+                subprocess.run(["git", "-C", str(work_repo), "commit", "-m", "v2"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work_repo), "push", "origin", "HEAD"], check=True, capture_output=True)
+
+                # Friend runs sync-packs -> gets Tree DP, new subskill, new pitfall WITHOUT losing personal progress/notes!
+                sres = sync_packs(fcfg)
+                self.assertEqual(len(sres["synced"]), 1)
+                self.assertEqual(sres["errors"], [])
+
+                g_after = SkillGraph.load(fcfg)
+                self.assertIn("Tree DP", g_after.skills)
+                dp_after = g_after.skills["Dynamic Programming"]
+                sub_levels = {s.name: s.level for s in dp_after.subskills}
+                self.assertEqual(sub_levels["State transitions"], 3)
+                self.assertEqual(sub_levels["LIS O(n log n)"], 0)
+                self.assertIn("[[My Personal DP Note]]", dp_after.notes)
+                self.assertIn("Friend private note must survive sync-packs.", dp_after.body)
+                self.assertIn("Forgetting base case for empty set", dp_after.body)
+
+                # Second sync-packs is a no-op (up_to_date)
+                sres2 = sync_packs(fcfg)
+                self.assertEqual(sres2["synced"], [])
+                self.assertEqual(sres2["up_to_date"], ["CPH"])
+
+                # 4. Standalone learning policy share -> import into friend vault (zero forking)
+                custom_pol = acfg.policies_path / "pedagogy" / "feynman-drill.md"
+                custom_pol.write_text(
+                    "---\npolicy_type: pedagogy\nname: feynman-drill\n---\n# Feynman Drill\nTeach it simply.\n",
+                    encoding="utf-8",
+                )
+                pol_file = t / "feynman-drill.md"
+                pshr = share_pack(SkillGraph.load(acfg), policy="feynman-drill", out_file=pol_file)
+                self.assertEqual(pshr["kind"], "policy")
+                pimp = import_pack(fcfg, pol_file)
+                self.assertEqual(len(pimp["policies"]), 1)
+                self.assertTrue((fcfg.policies_path / "pedagogy" / "feynman-drill.md").exists())
+            finally:
+                if old_cache is None:
+                    os.environ.pop("LYCEUM_CACHE", None)
+                else:
+                    os.environ["LYCEUM_CACHE"] = old_cache
+
+
+if __name__ == "__main__":
+    unittest.main()

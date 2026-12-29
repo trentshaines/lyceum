@@ -1,0 +1,19 @@
+{
+  "name": "lyceum-obsidian-plugin",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Native Obsidian Skill Graph & Timeline viewer for Lyceum.",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "test": "node --experimental-strip-types --test tests/model.test.ts"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "obsidian": "latest",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lyceum"
+version = "0.2.0"
+description = "Lyceum — A personal school you build over time with your AI agent. Configurable agent skills and a filesystem-native scaffold for Obsidian."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+lyceum = "lyceum.cli:main"
+lyc = "lyceum.cli:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.package-dir]
+lyceum = "src/lyceum"
+"lyceum._skills" = "skills"
+"lyceum._policies" = "policies"
+"lyceum._templates" = "templates"
+
+[tool.setuptools.package-data]
+"*" = ["*.md", "*.yaml", "*.json", "*.js", "*.css", "**/*.md", "**/*.yaml", "**/*.json", "**/*.js", "**/*.css"]

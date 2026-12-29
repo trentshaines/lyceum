@@ -1,0 +1,72 @@
+# Custom Learning Policies, Sharing & Contributing
+
+You don't need to fork Lyceum to experiment with new teaching methods or share curricula — policies and packs are plain Markdown files that load and share directly through the CLI.
+
+---
+
+## 1. Create & Share a Custom Learning Policy (Zero Forking)
+
+Every skill uses a plain Markdown policy file in `Learning/policies/pedagogy/`. The mastery contract (`0–5` rubric, unprompted recall, `--edge-case` for L5, spaced review scheduling) lives in `Learning/Config.md` and `lyceum record`, so your policy only needs to describe **how the tutor should teach and probe**.
+
+Drop a file like `Learning/policies/pedagogy/feynman-drill.md`:
+
+```markdown
+---
+policy_type: pedagogy
+name: feynman-drill
+best_for_levels: [0, 5]
+default_record_kind: check
+params:
+  max_attempts_before_explain: 2
+---
+
+# Learning Policy: Feynman Teach-Back
+
+1. Ask the learner to explain the concept simply as if teaching a sharp peer, with one concrete example.
+2. Spot the exact point where hand-waving or hidden assumptions appear and probe just that gap.
+3. Keep each turn short (1 question at a time) and record checks with `lyceum record "<Skill>" --subskill "<Sub>" --result pass|fail [--prompted] [--edge-case]`.
+```
+
+Attach it to any skill (or set `default_learn_policy: feynman-drill` in `Learning/Config.md`):
+
+```bash
+lyceum update "<Skill>" --learn-policy feynman-drill
+```
+
+Share the standalone policy directly — or share a skill that uses it (custom policies are bundled automatically):
+
+```bash
+lyceum share --policy feynman-drill --gist     # Share just the policy (friends run: lyceum import <url>)
+lyceum share "<Skill>" --gist                  # Share skill + prerequisites + bundled policy together
+```
+
+---
+
+## 2. Share a Curriculum Pack
+
+- **Quick link (GitHub Gist):** `lyceum share "<Skill>" --gist` (or `--under "<Parent>" --gist`).
+- **Collaborative repo (with PRs):** `lyceum export ~/git/my-pack --under "<Parent>"` → `git push`.
+
+Personal mastery, review dates, linked notes, `## Misconceptions & Checkpoints`, and `## Working Notes` are automatically stripped on export; `## Goal`, optional `## Study Guide`, `## Common Pitfalls`, public `sources`, and bundled policies are preserved.
+
+---
+
+## 3. Local Development & Tests
+
+Python core (stdlib only, Python 3.10+):
+```bash
+uv tool install -e .
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+Obsidian Skill Graph plugin (`obsidian-plugin/`):
+```bash
+cd obsidian-plugin
+npm install
+npm test
+npm run build
+# Refresh bundled plugin inside Python package:
+cp main.js manifest.json styles.css ../templates/obsidian-plugin/
+```
+
+Pull requests for new pedagogy experiments, Obsidian plugin UX improvements, schedulers, and bug fixes are very welcome.

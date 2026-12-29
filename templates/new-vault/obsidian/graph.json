@@ -1,0 +1,54 @@
+{
+  "collapse-filter": false,
+  "search": "path:Learning/Skills",
+  "showTags": false,
+  "showAttachments": false,
+  "hideUnresolved": false,
+  "showOrphans": true,
+  "collapse-color-groups": false,
+  "colorGroups": [
+    {
+      "query": "[\"mastery\":5]",
+      "color": {
+        "a": 1,
+        "rgb": 2271053
+      }
+    },
+    {
+      "query": "[\"mastery\":4]",
+      "color": {
+        "a": 1,
+        "rgb": 3899375
+      }
+    },
+    {
+      "query": "[\"mastery\":3]",
+      "color": {
+        "a": 1,
+        "rgb": 16096779
+      }
+    },
+    {
+      "query": "[\"mastery\":2]",
+      "color": {
+        "a": 1,
+        "rgb": 14251782
+      }
+    },
+    {
+      "query": "[\"mastery\":1]",
+      "color": {
+        "a": 1,
+        "rgb": 7041664
+      }
+    },
+    {
+      "query": "[\"mastery\":0]",
+      "color": {
+        "a": 1,
+        "rgb": 5199969
+      }
+    }
+  ],
+  "showArrow": true
+}
