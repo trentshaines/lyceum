@@ -317,7 +317,7 @@ def record_attempt(
             card.mastery = clamped
             card.checks_at_level = 0
         card.last_tested = today
-        if clamped > 0 and card.review_interval is None:
+        if clamped > 0 and card.review_interval is None and card.review_policy != "none":
             sched = scheduler.next_schedule(card, config, rating="good", today=today)
             card.review_interval = sched.interval
             card.next_review = sched.next_review
@@ -326,12 +326,13 @@ def record_attempt(
         note = f"Placed directly at level {clamped}/5."
     elif passed:
         card.fail_streak = 0
-        sched = scheduler.next_schedule(card, config, rating=eff_rating, today=today)
         card.last_tested = today
-        card.review_interval = sched.interval
-        card.next_review = sched.next_review
-        card.stability = sched.stability
-        card.difficulty = sched.difficulty
+        if card.review_policy != "none":
+            sched = scheduler.next_schedule(card, config, rating=eff_rating, today=today)
+            card.review_interval = sched.interval
+            card.next_review = sched.next_review
+            card.stability = sched.stability
+            card.difficulty = sched.difficulty
 
         if target_sub is not None:
             target_sub.checks += 1
@@ -378,12 +379,13 @@ def record_attempt(
             )
     else:
         card.fail_streak += 1
-        sched = scheduler.next_schedule(card, config, rating="again", today=today)
         card.last_tested = today
-        card.review_interval = sched.interval
-        card.next_review = sched.next_review
-        card.stability = sched.stability
-        card.difficulty = sched.difficulty
+        if card.review_policy != "none" or is_review:
+            sched = scheduler.next_schedule(card, config, rating="again", today=today)
+            card.review_interval = sched.interval
+            card.next_review = sched.next_review
+            card.stability = sched.stability
+            card.difficulty = sched.difficulty
 
         demote = is_review or card.fail_streak >= 2
         if target_sub is not None:
@@ -506,9 +508,7 @@ def build_due_queue(
             "blocking_prereqs": blockers,
         }
 
-        review_enabled = card.review_policy != "none" and (
-            card.mastery >= card.target_level or card.priority == "maintain" or card.last_tested is not None
-        )
+        review_enabled = card.active_phase in {"review", "maintain"}
         if review_enabled and days_overdue is not None and days_overdue >= 0:
             sort_key = (PRIORITY_RANK.get(card.priority, 1), -days_overdue, title.lower())
             reviews_due.append((sort_key, entry))

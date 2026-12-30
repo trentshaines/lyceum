@@ -79,7 +79,7 @@ def build_context(
     if mode == "learn":
         policy_override = card.learn_policy
     elif mode == "review":
-        policy_override = card.review_policy if card.review_policy != "none" else card.learn_policy
+        policy_override = card.review_policy if card.review_policy != "none" else "anki-recall"
     else:
         policy_override = None
 

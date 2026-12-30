@@ -602,7 +602,11 @@ def create_skill(
         priority=priority,
         status="queued" if priority != "parked" else "parked",
         learn_policy=learn_policy or config.default_learn_policy,
-        review_policy=review_policy or config.default_review_policy,
+        review_policy=(
+            review_policy
+            if review_policy is not None
+            else ("anki-recall" if priority.lower() == "maintain" else config.default_review_policy)
+        ),
         note_policy=note_policy or config.default_note_policy,
         grounding=eff_grounding,
         deadline=parse_iso_date(deadline),
@@ -711,6 +715,9 @@ def update_skill(
     if priority is not None:
         card.priority = priority.lower()
         changes.append(f"priority={card.priority}")
+        if card.priority == "maintain" and review_policy is None and card.review_policy == "none":
+            card.review_policy = "anki-recall"
+            changes.append("review_policy=anki-recall")
     if target_level is not None:
         card.target_level = max(1, min(5, int(target_level)))
         changes.append(f"target={card.target_level}")

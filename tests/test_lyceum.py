@@ -273,8 +273,30 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             cfg = VaultConfig.load(root)
             today = dt.date(2026, 12, 26)
 
-            # Closed loop: Learn (lyceum-default) -> Retain (anki-recall) -> Repair (lyceum-default on miss)
-            loop_card = create_skill(cfg, "LoopSkill", domain="CS", subskills=["Core"], target_level=4)
+            # Default vault is learn-only (opt-in spaced repetition): zero surprise Anki backlog
+            default_card = create_skill(cfg, "OneOff", domain="CS", subskills=["Core"], target_level=4)
+            self.assertEqual(default_card.review_policy, "none")
+            record_attempt(default_card, cfg, passed=True, today=today, subskill_name="Core", set_level=2)
+            default_card.save()
+            self.assertIsNone(default_card.next_review)
+            status_in_prog = render_status_tree_ascii(
+                SkillGraph.load(cfg), [default_card], today=today + dt.timedelta(days=3)
+            )
+            self.assertIn("▶ OneOff", status_in_prog)
+            self.assertIn("last 3d ago", status_in_prog)
+            self.assertNotIn("overdue", status_in_prog)
+
+            record_attempt(default_card, cfg, passed=True, today=today, subskill_name="Core", set_level=4)
+            default_card.save()
+            self.assertEqual(default_card.active_phase, "complete")
+            self.assertIsNone(default_card.next_review)
+            q_future = build_due_queue(SkillGraph.load(cfg), today=today + dt.timedelta(days=30))
+            self.assertNotIn("OneOff", [r["title"] for r in q_future["reviews_due"]])
+
+            # Opt-in spaced review: Learn (lyceum-default) -> Retain (anki-recall) -> Repair (lyceum-default on miss)
+            loop_card = create_skill(
+                cfg, "LoopSkill", domain="CS", subskills=["Core"], target_level=4, review_policy="anki-recall"
+            )
             self.assertEqual(loop_card.active_policy, "lyceum-default")
             self.assertEqual(loop_card.active_phase, "learn")
             record_attempt(loop_card, cfg, passed=True, today=today, subskill_name="Core", set_level=4)
@@ -287,24 +309,15 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             self.assertEqual(loop_card.active_policy, "lyceum-default")
             self.assertEqual(loop_card.active_phase, "learn")
 
-            # Learn-only mode (review_policy: none): clears next_review once mastered & skips sv due
-            learn_only = create_skill(
-                cfg, "OneOff", domain="CS", subskills=["Core"], target_level=4, review_policy="none"
-            )
-            record_attempt(learn_only, cfg, passed=True, today=today, subskill_name="Core", set_level=4)
-            learn_only.save()
-            self.assertEqual(learn_only.active_phase, "complete")
-            self.assertIsNone(learn_only.next_review)
-            q_future = build_due_queue(SkillGraph.load(cfg), today=today + dt.timedelta(days=30))
-            self.assertNotIn("OneOff", [r["title"] for r in q_future["reviews_due"]])
-
     def test_timeline_snapshot_tracks_learn_and_review_over_time(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             init_vault(root, mode="new", install_skills=[])
             cfg = VaultConfig.load(root)
 
-            a = create_skill(cfg, "Attention", domain="ML", subskills=["QKV"], target_level=4)
+            a = create_skill(
+                cfg, "Attention", domain="ML", subskills=["QKV"], target_level=4, review_policy="anki-recall"
+            )
             a.created = dt.date(2026, 12, 1)
             a.save()
 
@@ -466,7 +479,7 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             self.assertEqual(cfg.scheduler, "fsrs")
 
             today = dt.date(2026, 12, 26)
-            prereq = create_skill(cfg, "Attention", domain="ML", subskills=["QKV"])
+            prereq = create_skill(cfg, "Attention", domain="ML", subskills=["QKV"], review_policy="anki-recall")
             child = create_skill(
                 cfg,
                 "KV Cache",
@@ -474,6 +487,7 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
                 depends_on=["Attention"],
                 deadline="2027-01-05",
                 subskills=["Memory math"],
+                review_policy="anki-recall",
             )
 
             # Place prereq at 3/5 (sets initial FSRS stability & next_review)

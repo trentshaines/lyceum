@@ -103,7 +103,7 @@ class VaultConfig:
     implicit_credit: bool = True  # FIRe: passing advanced skills refreshes prereqs
     implicit_credit_factor: float = 0.35
     default_learn_policy: str = "lyceum-default"
-    default_review_policy: str = "anki-recall"  # set "none" for learn-only (no spaced review after mastery)
+    default_review_policy: str = "none"  # opt-in spaced review ("none" default; set "anki-recall" for vault-wide SR)
     default_note_policy: str = "ask"
     default_grounding: str = "guided"  # "strict" | "guided" | "open"
     vault_indexing: str = "focused"  # "focused" | "full"
@@ -189,7 +189,7 @@ class VaultConfig:
             default_learn_policy=str(
                 raw.get("default_learn_policy") or raw.get("default_learning_policy") or "lyceum-default"
             ),
-            default_review_policy=str(raw.get("default_review_policy") or "anki-recall"),
+            default_review_policy=str(raw.get("default_review_policy") or "none"),
             default_note_policy=str(raw.get("default_note_policy") or "ask"),
             default_grounding=str(raw.get("default_grounding") or "guided"),
             vault_indexing=str(raw.get("vault_indexing") or "focused"),
@@ -226,7 +226,7 @@ class VaultConfig:
             "- **`scheduler`**: `ladder` *(default)* or `fsrs` *(Anki-grade adaptive intervals)*\n"
             "- **`implicit_credit`**: `true` refreshes prerequisites when you pass an advanced skill\n"
             "- **`default_learn_policy`**: `lyceum-default` *(fork)* or `jane-street-socratic` *(original)*\n"
-            "- **`default_review_policy`**: `anki-recall` or `none` *(learn-only, no spaced reviews after mastery)*\n"
+            "- **`default_review_policy`**: `none` *(default, opt-in per skill)* or `anki-recall` *(vault-wide spaced review after mastery)*\n"
             "- **`default_note_policy`**: `ask` *(default)*, `auto`, or `manual`\n"
             "- **`default_grounding`**: `strict`, `guided`, or `open`\n"
             "- **`vault_indexing`**: `focused` *(default)* or `full` *(deep whole-vault scan)*\n"
@@ -396,9 +396,15 @@ class SkillCard:
         grounding_val = fm.get("grounding")
         grounding = str(grounding_val).lower() if grounding_val else (default_gr if sources else "open")
 
+        priority_val = str(fm.get("priority") or "normal").lower()
         learn_pol = str(fm.get("learn_policy") or fm.get("learning_policy") or default_lp)
         rev_pol_raw = fm.get("review_policy")
-        review_pol = str(rev_pol_raw).lower() if rev_pol_raw is not None and str(rev_pol_raw).strip() else default_rp
+        if rev_pol_raw is not None and str(rev_pol_raw).strip():
+            review_pol = str(rev_pol_raw).lower()
+        elif priority_val == "maintain":
+            review_pol = "anki-recall"
+        else:
+            review_pol = default_rp
 
         return cls(
             path=path,
@@ -407,7 +413,7 @@ class SkillCard:
             domain=str(fm.get("domain") or "General"),
             mastery=max(0, min(5, int(fm.get("mastery") or 0))),
             target_level=max(1, min(5, int(fm.get("target_level") or default_tl))),
-            priority=str(fm.get("priority") or "normal").lower(),
+            priority=priority_val,
             status=str(fm.get("status") or "active").lower(),
             learn_policy=learn_pol,
             review_policy=review_pol,

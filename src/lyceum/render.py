@@ -70,33 +70,41 @@ def render_skill_ascii(card: SkillCard, focus: str | None = None) -> str:
     return "\n".join(lines)
 
 
+def _format_last_studied(last_tested: dt.date, today: dt.date) -> str:
+    days = (today - last_tested).days
+    if days <= 0:
+        return "last today"
+    return f"last {days}d ago"
+
+
 def _skill_glyph_and_note(graph: SkillGraph, card: SkillCard, today: dt.date) -> tuple[str, str]:
     if card.priority == "parked" or card.status == "parked":
         return "·", "parked"
     if graph.is_umbrella(card.title):
         ch_cnt = len(graph.children.get(card.title, []))
         return "◈", f"group ({ch_cnt})"
-    is_due = card.next_review is not None and card.next_review <= today
-    if is_due:
-        days = (today - card.next_review).days  # type: ignore[operator]
-        note = "due today" if days == 0 else f"overdue {days}d"
-        if card.priority == "maintain":
-            note += " · maintain"
-        return "!", note
+    phase = card.active_phase
+    if phase in {"review", "maintain"}:
+        if card.next_review is not None and card.next_review <= today:
+            days = (today - card.next_review).days
+            note = "due today" if days == 0 else f"overdue {days}d"
+            if phase == "maintain":
+                note += " · maintain"
+            return "!", note
+        if phase == "review":
+            nxt = f"next {card.next_review.isoformat()}" if card.next_review else "mastered"
+            return "✓", nxt
+        nxt = f"maintain · next {card.next_review.isoformat()}" if card.next_review else "maintain"
+        return "·", nxt
+    if phase == "complete":
+        return "✓", "mastered"
     blockers = graph.blocking_prereqs(card.title)
     if blockers:
         short = blockers[0] if len(blockers[0]) <= 24 else blockers[0][:23] + "…"
         extra = f" +{len(blockers)-1}" if len(blockers) > 1 else ""
         return "·", f"needs {short}{extra}"
-    if card.mastery >= card.target_level:
-        nxt = f"next {card.next_review.isoformat()}" if card.next_review else "mastered"
-        return "✓", nxt
-    if card.priority == "maintain":
-        nxt = f"maintain · next {card.next_review.isoformat()}" if card.next_review else "maintain"
-        return "▶", nxt
-    if card.progress_pct > 0:
-        nxt = f"next {card.next_review.isoformat()}" if card.next_review else "ready"
-        return "▶", nxt
+    if card.last_tested is not None:
+        return "▶", _format_last_studied(card.last_tested, today)
     return "▶", "ready"
 
 
@@ -121,14 +129,20 @@ def render_status_tree_ascii(
         dom_titles = {c.title for c in dom_cards}
         leaves = [c for c in dom_cards if not graph.is_umbrella(c.title)]
         avg_pct = round(sum(c.progress_pct for c in leaves) / len(leaves)) if leaves else 0
-        due_cnt = sum(1 for c in leaves if c.next_review is not None and c.next_review <= today and c.priority != "parked")
+        due_cnt = sum(
+            1
+            for c in leaves
+            if c.active_phase in {"review", "maintain"}
+            and c.next_review is not None
+            and c.next_review <= today
+            and c.priority != "parked"
+        )
         ready_cnt = sum(
             1
             for c in leaves
-            if c.priority in {"high", "normal"}
-            and c.mastery < c.target_level
+            if c.active_phase == "learn"
+            and c.priority in {"high", "normal"}
             and not graph.blocking_prereqs(c.title)
-            and not (c.next_review is not None and c.next_review <= today)
         )
         meta_parts = [f"{avg_pct}%"]
         if due_cnt:
