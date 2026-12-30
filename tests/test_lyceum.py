@@ -1015,6 +1015,69 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("FlashAttention", buf.getvalue())
 
+    def test_prefs_registry_setup_walkthrough_and_atomic_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Vault"
+            init_res = init_vault(root, mode="new", install_skills=[], vendor_script=False)
+            checklist_by_id = {c["id"]: c for c in init_res["setup_checklist"]}
+            self.assertIn("preferences_and_profile", checklist_by_id)
+            setup_keys = [p["key"] for p in checklist_by_id["preferences_and_profile"]["setup_preferences"]]
+            self.assertEqual(setup_keys, ["default_review_policy", "scheduler", "teach_vs_drill"])
+
+            # Inspect via CLI (--setup --json)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["prefs", "--setup", "--json", "--vault", str(root)])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            by_key = {p["key"]: p for p in data["preferences"]}
+            self.assertEqual(by_key["default_review_policy"]["value"], "none")
+            self.assertEqual(by_key["teach_vs_drill"]["value"], "adaptive")
+
+            # Atomically set config + profile prefs + background + override
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli_main(
+                    [
+                        "prefs",
+                        "--vault",
+                        str(root),
+                        "--set",
+                        "default_review_policy=anki-recall",
+                        "--set",
+                        "scheduler=fsrs",
+                        "--set",
+                        "teach_vs_drill=strict-drill",
+                        "--set",
+                        "grounding=strict",
+                        "--strong",
+                        "C++, algorithms",
+                        "--building",
+                        "LLM systems",
+                        "--override",
+                        "ML: interactive_coding=proactive",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+
+            cfg = VaultConfig.load(root)
+            self.assertEqual(cfg.default_review_policy, "anki-recall")
+            self.assertEqual(cfg.scheduler, "fsrs")
+            self.assertEqual(cfg.default_grounding, "strict")
+            ptxt = cfg.learner_profile_path.read_text(encoding="utf-8")
+            self.assertIn("- **`teach_vs_drill`:** `strict-drill`", ptxt)
+            self.assertIn("- **`grounding`:** `strict`", ptxt)
+            self.assertIn("C++, algorithms", ptxt)
+            self.assertIn("LLM systems", ptxt)
+            self.assertIn("ML: interactive_coding=proactive", ptxt)
+
+            # Invalid value fails fast cleanly
+            buf_err = io.StringIO()
+            with redirect_stdout(buf_err):
+                rc_bad = cli_main(["prefs", "--vault", str(root), "--set", "scheduler=bogus"])
+            self.assertEqual(rc_bad, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

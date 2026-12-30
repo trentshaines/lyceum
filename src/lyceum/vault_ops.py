@@ -22,6 +22,7 @@ from .models import (
     to_wikilink,
 )
 from .packs import export_pack, import_pack, share_pack, sync_packs  # noqa: F401
+from .prefs import read_preferences
 from .render import update_study_map_and_roadmaps
 
 
@@ -299,21 +300,20 @@ def build_setup_checklist(
             }
         )
 
-    profile_needs_fill = True
-    if config.learner_profile_path.exists():
-        ptxt = config.learner_profile_path.read_text(encoding="utf-8")
-        profile_needs_fill = "*(e.g.," in ptxt
+    setup_prefs = read_preferences(config, timing="setup")
+    profile_needs_fill = setup_prefs["profile"]["needs_personalization"]
     checklist.append(
         {
-            "id": "learner_profile",
+            "id": "preferences_and_profile",
             "status": "action_needed" if profile_needs_fill else "ok",
-            "check": "Learner Profile personalization",
+            "check": "Preferences & Learner Profile walkthrough",
             "fix_hint": (
-                "Ask the user 2 quick questions (background + what they want to learn now) and update Learning/Learner Profile.md."
+                "Walk the user briefly through the setup preferences (background/focus, whether to enable spaced repetition by default + scheduler, and teach-vs-drill style) using `lyceum prefs --setup --json`, then save their choices atomically via `lyceum prefs --set <key>=<value> --strong \"...\" --building \"...\"`."
                 if profile_needs_fill
-                else "Learner Profile.md is personalized."
+                else "Learner Profile is personalized. Run `lyceum prefs` anytime to inspect or adjust preferences."
             ),
-            "agent_can_fix": profile_needs_fill,
+            "setup_preferences": setup_prefs["preferences"],
+            "agent_can_fix": True,
         }
     )
 

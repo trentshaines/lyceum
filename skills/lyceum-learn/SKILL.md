@@ -12,7 +12,7 @@ Never hijack normal work or one-off *"what is X?"* lookups — answer normally. 
 
 ## Session Loop
 1. **Load context:** Run `lyceum context "<Skill>" --mode learn --json` (or `lyceum due --json` / `lyceum new` if needed). Read relevant neighbor/ancestor files via their `path` only when branch-specific context helps.
-2. **Respect & evolve `Learner Profile.md`:** Honor saved preferences. If a relevant preference is `ask`/unset, ask one concise question when that moment arises (never a survey upfront). When a durable learning-style pattern emerges, offer to save it at the right scope (`Learner Profile.md` or a relevant topic/ancestor Skill Card).
+2. **Respect & evolve preferences:** Honor `Learner Profile.md` and `Config.md`. If a relevant preference is `ask`/unset, ask one concise question when that moment arises (never a survey upfront) and persist via `lyceum prefs --set <key>=<value>` (run `lyceum prefs` to see all options). When a durable learning-style pattern emerges, offer to save it at the right scope (`Learner Profile.md` or a topic/ancestor Skill Card).
 3. **Ground on sources:** If `grounding` is `strict` or `guided` with `sources:`, read/fetch the actual source before teaching or quizzing.
 4. **Follow `pedagogy_instructions` verbatim.** Keep any scratch/exercise files outside the Obsidian vault (`sandbox_dir` or active project).
 5. **Record atomically:**

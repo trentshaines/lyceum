@@ -51,7 +51,7 @@ Talk to your agent naturally — it handles state, scheduling, and graph updates
 Copy and paste this into your AI agent:
 
 ```text
-Install and set up Lyceum from https://github.com/trentshaines/lyceum. Install the CLI (uv tool install git+https://github.com/trentshaines/lyceum.git or pip install), ask whether I want to attach an existing Obsidian vault (--existing) or start a fresh folder (--new ~/MyStudy), run lyceum init ... --install-skill all+global --json, walk through setup_checklist (offer to install Obsidian if I don't have it yet), personalize my Learner Profile.md in 2 quick questions, and help me pick my first skill.
+Install and set up Lyceum from https://github.com/trentshaines/lyceum. Install the CLI (uv tool install git+https://github.com/trentshaines/lyceum.git or pip install), ask whether I want to attach an existing Obsidian vault (--existing) or start a fresh folder (--new ~/MyStudy), run lyceum init ... --install-skill all+global --json, walk through setup_checklist (offer to install Obsidian if I don't have it yet, walk me through the options in lyceum prefs --setup including whether to enable spaced repetition by default, and save my choices with lyceum prefs --set), and help me pick my first skill.
 ```
 
 ### Option 2: Manual CLI *(Python 3.10+ stdlib only)*

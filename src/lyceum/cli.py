@@ -14,6 +14,7 @@ from .context import build_context
 from .dag import SkillGraph
 from .models import VaultConfig
 from .plugins import RENDERER_GROUP, SCHEDULER_GROUP, discover_plugins
+from .prefs import read_preferences, render_preferences_text, set_preferences
 from .render import (
     BUILTIN_RENDERERS,
     render_ascii_around,
@@ -619,6 +620,32 @@ def _cmd_sync_packs(args: argparse.Namespace) -> int:
     return 1 if res["errors"] else 0
 
 
+def _cmd_prefs(args: argparse.Namespace) -> int:
+    cfg = VaultConfig.load(_find_vault_root(args.vault))
+    has_writes = bool(args.set or args.strong is not None or args.building is not None or args.override is not None)
+    if has_writes:
+        updates: dict[str, str] = {}
+        for item in args.set:
+            if "=" not in item:
+                raise ValueError(f"Expected key=value for --set, got '{item}'")
+            k, v = item.split("=", 1)
+            updates[k.strip()] = v.strip()
+        res = set_preferences(
+            cfg,
+            updates,
+            strong_foundations=args.strong,
+            currently_building=args.building,
+            override=args.override,
+        )
+        summary = ", ".join(f"{k}={v}" for k, v in res["applied"].items())
+        _emit(res, args.json, f"Updated preferences: {summary}")
+        return 0
+
+    data = read_preferences(cfg, timing="setup" if args.setup else None)
+    _emit(data, args.json, render_preferences_text(data, setup_only=args.setup))
+    return 0
+
+
 def _cmd_policies(args: argparse.Namespace) -> int:
     cfg = VaultConfig.load(_find_vault_root(args.vault))
     ped = sorted(p.stem for p in (cfg.policies_path / "pedagogy").glob("*.md")) if (cfg.policies_path / "pedagogy").is_dir() else []
@@ -882,6 +909,15 @@ def build_parser() -> argparse.ArgumentParser:
     s_sync = sub.add_parser("sync-packs", parents=[common], help="Pull latest upstream updates for subscribed packs in Learning/Packs.md")
     s_sync.add_argument("--pack", help="Optional filter by pack name or URL")
     s_sync.set_defaults(func=_cmd_sync_packs)
+
+    # prefs
+    s_prf = sub.add_parser("prefs", parents=[common], help="Inspect or atomically update Lyceum preferences (Config.md + Learner Profile.md)")
+    s_prf.add_argument("--setup", action="store_true", help="Show only the onboarding setup preferences and options")
+    s_prf.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="Set a preference atomically (repeatable)")
+    s_prf.add_argument("--strong", help="Update 'Strong foundations' in Learner Profile.md")
+    s_prf.add_argument("--building", help="Update 'Currently building' in Learner Profile.md")
+    s_prf.add_argument("--override", help="Append a scoped override in Learner Profile.md")
+    s_prf.set_defaults(func=_cmd_prefs)
 
     # policies
     s_pol = sub.add_parser("policies", parents=[common], help="List available pedagogy policies, note policies, schedulers, and renderers")
