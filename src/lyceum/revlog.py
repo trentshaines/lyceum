@@ -87,12 +87,36 @@ def compute_stats(
     recent_retention = round((recent_passes / len(recent)) * 100, 1) if recent else None
 
     # Daily counts and streak
-    active_dates: set[str] = {str(e.get("date")) for e in events if e.get("date")}
+    daily_counts: dict[str, int] = {}
+    for e in events:
+        d = str(e.get("date") or "")
+        if d:
+            daily_counts[d] = daily_counts.get(d, 0) + 1
+    active_dates: set[str] = set(daily_counts.keys())
     streak = 0
     cursor = today
     while cursor.isoformat() in active_dates:
         streak += 1
         cursor -= dt.timedelta(days=1)
+
+    # 28-day Unicode heatmap (░▒▓█) and 14-day activity sparkline (▁▂▃▄▅▆▇█)
+    heat_chars = "░▒▓█"
+    last_28 = [daily_counts.get((today - dt.timedelta(days=i)).isoformat(), 0) for i in range(27, -1, -1)]
+    heatmap_28d = "".join(
+        heat_chars[0] if c == 0 else heat_chars[1] if c == 1 else heat_chars[2] if c <= 3 else heat_chars[3]
+        for c in last_28
+    )
+    spark_chars = "▁▂▃▄▅▆▇█"
+    last_14 = last_28[-14:]
+    max_14 = max(last_14) if last_14 else 0
+    sparkline_14d = (
+        "".join(
+            spark_chars[0] if c == 0 else spark_chars[min(len(spark_chars) - 1, max(1, round((c / max_14) * (len(spark_chars) - 1))))]
+            for c in last_14
+        )
+        if max_14 > 0
+        else "▁" * 14
+    )
 
     by_skill: dict[str, dict[str, int]] = {}
     for e in scored:
@@ -123,6 +147,8 @@ def compute_stats(
         "recent_retention_pct": recent_retention,
         "streak_days": streak,
         "active_days": len(active_dates),
+        "activity_heatmap_28d": heatmap_28d,
+        "activity_sparkline_14d": sparkline_14d,
         "hardest_skills": hardest,
     }
 

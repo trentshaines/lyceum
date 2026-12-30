@@ -16,9 +16,11 @@ from .models import VaultConfig
 from .plugins import RENDERER_GROUP, SCHEDULER_GROUP, discover_plugins
 from .render import (
     BUILTIN_RENDERERS,
+    render_ascii_dag,
     render_canvas_dict,
     render_mermaid_dag,
     render_skill_ascii,
+    render_status_tree_ascii,
     update_study_map_and_roadmaps,
 )
 from .revlog import compute_stats, read_events, snapshot_at
@@ -195,14 +197,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         _emit({"skills": []}, args.json, "No skills found yet. Run `lyceum new <title>` to add one.")
         return 0
 
-    lines = [f"Vault: {cfg.vault_root} ({len(cards)} skill(s), scheduler: {cfg.scheduler})\n"]
-    for c in cards:
-        due_str = f"next:{c.next_review.isoformat()}" if c.next_review else "unscheduled"
-        lines.append(
-            f"- [{c.domain}] {c.title:<28} {c.mastery}/{c.target_level} ({c.progress_pct:>3}%)  "
-            f"[{c.priority:<6} | {c.status:<8} | {due_str}]"
-        )
-    _emit({"skills": summary}, args.json, "\n".join(lines))
+    tree_text = render_status_tree_ascii(graph, cards)
+    _emit({"skills": summary}, args.json, tree_text)
     return 0
 
 
@@ -345,9 +341,11 @@ def _cmd_record(args: argparse.Namespace) -> int:
 def _cmd_map(args: argparse.Namespace) -> int:
     cfg = VaultConfig.load(_find_vault_root(args.vault))
     graph = SkillGraph.load(cfg)
-    if args.stdout:
+    if args.stdout or args.format == "ascii":
         if args.format == "canvas":
             print(json.dumps(render_canvas_dict(graph, domain=args.domain), indent=2))
+        elif args.format == "ascii":
+            print(render_ascii_dag(graph, domain=args.domain, under=args.under))
         else:
             print(render_mermaid_dag(graph, domain=args.domain))
         return 0
@@ -500,6 +498,8 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         f"  Scored checks:    {stats['total_scored']} total ({stats['recent_scored']} in last {stats['window_days']}d)",
         f"  Retention:        {stats['overall_retention_pct'] if stats['overall_retention_pct'] is not None else '-'}% overall | "
         f"{stats['recent_retention_pct'] if stats['recent_retention_pct'] is not None else '-'}% ({stats['window_days']}d)",
+        f"  Activity (28d):   {stats['activity_heatmap_28d']}  (less ░▒▓█ more)",
+        f"  Trend (14d):      {stats['activity_sparkline_14d']}",
     ]
     if stats["hardest_skills"]:
         lines.append("  Hardest skills:")
@@ -784,9 +784,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_rec.set_defaults(func=_cmd_record)
 
     # map
-    s_map = sub.add_parser("map", parents=[common], help="Regenerate Study Map.md (Mermaid), Study Map.canvas, and domain roadmaps")
+    s_map = sub.add_parser("map", parents=[common], help="Regenerate Study Map.md (Mermaid), Study Map.canvas, or print an ASCII DAG")
     s_map.add_argument("--domain", help="Scope stdout map to a single domain")
-    s_map.add_argument("--format", choices=["mermaid", "canvas"], help="Limit to a single renderer")
+    s_map.add_argument("--under", help="Scope ASCII map to descendants under a parent node")
+    s_map.add_argument("--format", choices=["mermaid", "canvas", "ascii"], help="Limit to a single renderer (ascii prints to stdout)")
     s_map.add_argument("--stdout", action="store_true", help="Print map to stdout without writing files")
     s_map.set_defaults(func=_cmd_map)
 

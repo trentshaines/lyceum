@@ -1,6 +1,7 @@
 """Pluggable mind-map renderers: ASCII bars, Mermaid DAG, and native Obsidian JSON Canvas."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 from pathlib import Path
@@ -48,7 +49,7 @@ def render_skill_ascii(card: SkillCard, focus: str | None = None) -> str:
     overall = f"overall: {ascii_pct_bar(card.progress_pct)} {card.progress_pct}%"
     width = max(65, len(header) + len(overall) + 4)
     pad = max(2, width - len(header) - len(overall))
-    sep = "-" * width
+    sep = "─" * width
 
     lines = [f"{header}{' ' * pad}{overall}", sep]
     if card.subskills:
@@ -56,16 +57,182 @@ def render_skill_ascii(card: SkillCard, focus: str | None = None) -> str:
         for s in card.subskills:
             marker = ""
             if focus and focus.lower() == s.name.lower():
-                marker = "  <- current focus"
+                marker = "  ◀ focus"
             elif s.level >= 5:
-                marker = "  * mastered"
+                marker = "  ★ teachable"
             elif s.level >= 4:
-                marker = "  * independent"
+                marker = "  ● independent"
             label = s.name if len(s.name) <= name_w else s.name[: name_w - 1] + "…"
             lines.append(f"{label:<{name_w}}  [{ascii_bar(s.level)}]  {s.level}/5{marker}")
     else:
         lines.append(f"{card.title:<24}  [{ascii_bar(card.mastery)}]  {card.mastery}/5")
     lines.append(sep)
+    return "\n".join(lines)
+
+
+def _skill_glyph_and_note(graph: SkillGraph, card: SkillCard, today: dt.date) -> tuple[str, str]:
+    if card.priority == "parked" or card.status == "parked":
+        return "◇", "parked"
+    if graph.is_umbrella(card.title):
+        ch_cnt = len(graph.children.get(card.title, []))
+        return "◈", f"group ({ch_cnt})"
+    is_due = card.next_review is not None and card.next_review <= today
+    if is_due:
+        days = (today - card.next_review).days  # type: ignore[operator]
+        note = "due today" if days == 0 else f"overdue {days}d"
+        if card.priority == "maintain":
+            note += " · maintain"
+        return "◉", note
+    blockers = graph.blocking_prereqs(card.title)
+    if blockers:
+        short = blockers[0] if len(blockers[0]) <= 24 else blockers[0][:23] + "…"
+        extra = f" +{len(blockers)-1}" if len(blockers) > 1 else ""
+        return "◌", f"blocked ← {short}{extra}"
+    if card.mastery >= card.target_level:
+        nxt = f"next {card.next_review.isoformat()}" if card.next_review else "mastered"
+        return "●", nxt
+    if card.priority == "maintain":
+        nxt = f"maintain · next {card.next_review.isoformat()}" if card.next_review else "maintain"
+        return ("◐" if card.progress_pct > 0 else "○"), nxt
+    if card.progress_pct > 0:
+        nxt = f"next {card.next_review.isoformat()}" if card.next_review else "ready"
+        return "◐", nxt
+    return "○", "ready"
+
+
+def render_status_tree_ascii(
+    graph: SkillGraph,
+    cards: list[SkillCard],
+    *,
+    today: dt.date | None = None,
+) -> str:
+    """Render a clean Unicode grouped skill tree with mastery bars and active frontier markers."""
+    today = today or dt.date.today()
+    title_set = {c.title for c in cards}
+    by_domain: dict[str, list[SkillCard]] = {}
+    for c in cards:
+        by_domain.setdefault(c.domain, []).append(c)
+
+    lines = [f"Vault: {graph.config.vault_root.name} ({len(cards)} skill(s) · scheduler: {graph.config.scheduler})"]
+    label_w = 38
+
+    for dom in sorted(by_domain):
+        dom_cards = by_domain[dom]
+        dom_titles = {c.title for c in dom_cards}
+        leaves = [c for c in dom_cards if not graph.is_umbrella(c.title)]
+        avg_pct = round(sum(c.progress_pct for c in leaves) / len(leaves)) if leaves else 0
+        due_cnt = sum(1 for c in leaves if c.next_review is not None and c.next_review <= today and c.priority != "parked")
+        ready_cnt = sum(
+            1
+            for c in leaves
+            if c.priority in {"high", "normal"}
+            and c.mastery < c.target_level
+            and not graph.blocking_prereqs(c.title)
+            and not (c.next_review is not None and c.next_review <= today)
+        )
+        meta_parts = [f"{avg_pct}%"]
+        if due_cnt:
+            meta_parts.append(f"{due_cnt} due")
+        if ready_cnt:
+            meta_parts.append(f"{ready_cnt} ready")
+        lines.append("")
+        lines.append(f"{dom}  ({' · '.join(meta_parts)})")
+
+        # Build part_of tree within this domain
+        children_map: dict[str, list[str]] = {}
+        roots: list[str] = []
+        for c in dom_cards:
+            dom_pars = [p for p in graph.parents.get(c.title, []) if p in dom_titles]
+            if dom_pars:
+                children_map.setdefault(dom_pars[0], []).append(c.title)
+            else:
+                roots.append(c.title)
+
+        visited: set[str] = set()
+
+        def _emit_node(title: str, prefix: str, is_last: bool) -> None:
+            if title in visited:
+                return
+            visited.add(title)
+            card = graph.skills[title]
+            branch = "└─ " if is_last else "├─ "
+            glyph, note = _skill_glyph_and_note(graph, card, today)
+            pct = graph.effective_progress_pct(title)
+            avail = max(16, label_w - len(prefix))
+            shown = title if len(title) <= avail else title[: avail - 1] + "…"
+            left = f"{prefix}{branch}{glyph} {shown}"
+            pad = max(2, label_w + 7 - len(left))
+            lines.append(f"{left}{' ' * pad}[{ascii_pct_bar(pct)}] {pct:>3}%  {note}")
+            kids = [k for k in children_map.get(title, []) if k in title_set]
+            child_prefix = prefix + ("   " if is_last else "│  ")
+            for idx, kid in enumerate(kids):
+                _emit_node(kid, child_prefix, idx == len(kids) - 1)
+
+        for idx, r in enumerate(roots):
+            _emit_node(r, "", idx == len(roots) - 1)
+
+    lines.append("")
+    lines.append("Legend: ◉ due  ○ ready  ◐ active  ● mastered  ◌ blocked  ◇ parked")
+    return "\n".join(lines)
+
+
+def render_ascii_dag(
+    graph: SkillGraph,
+    *,
+    domain: str | None = None,
+    under: str | None = None,
+    today: dt.date | None = None,
+) -> str:
+    """Render a cleanly aligned layered Unicode prerequisite DAG for terminal/chat display."""
+    today = today or dt.date.today()
+    scoped: set[str] | None = None
+    if under:
+        rc = graph.resolve(under)
+        if not rc:
+            raise KeyError(f"Parent skill not found: {under}")
+        scoped = graph.descendants(rc.title) | {rc.title}
+
+    order = [
+        t
+        for t in graph.topological_order()
+        if (domain is None or graph.skills[t].domain.lower() == domain.lower())
+        and (scoped is None or t in scoped)
+    ]
+    if not order:
+        return "No skills match the current filter."
+
+    selected = set(order)
+    depth: dict[str, int] = {}
+    for t in order:
+        dep_depths = [depth[d] for d in graph.prereqs.get(t, []) if d in depth]
+        depth[t] = (max(dep_depths) + 1) if dep_depths else 0
+
+    by_layer: dict[int, list[str]] = {}
+    for t in order:
+        by_layer.setdefault(depth[t], []).append(t)
+
+    lines: list[str] = []
+    max_layer = max(by_layer.keys(), default=0)
+    for layer in sorted(by_layer):
+        tag = "Foundations" if layer == 0 else f"Layer {layer}"
+        lines.append(f"── {tag} " + "─" * max(4, 58 - len(tag)))
+        for t in by_layer[layer]:
+            card = graph.skills[t]
+            glyph, note = _skill_glyph_and_note(graph, card, today)
+            pct = graph.effective_progress_pct(t)
+            shown = t if len(t) <= 34 else t[:33] + "…"
+            box_body = f" {glyph} {shown:<34} [{ascii_pct_bar(pct)}] {pct:>3}% "
+            w = len(box_body)
+            lines.append(f"╭{'─' * w}╮")
+            lines.append(f"│{box_body}│  {note}")
+            lines.append(f"╰{'─' * w}╯")
+            unlocks = [u for u in graph.unlocks.get(t, []) if u in selected]
+            if unlocks:
+                u_str = ", ".join(unlocks[:3]) + (f" (+{len(unlocks)-3})" if len(unlocks) > 3 else "")
+                lines.append(f"   └─▶ unlocks: {u_str}")
+        if layer < max_layer:
+            lines.append("        │")
+            lines.append("        ▼")
     return "\n".join(lines)
 
 

@@ -16,6 +16,7 @@ Adaptive fork of `jane-street-socratic`: fluidly shifts between **`teach`** (com
 ## Principles
 - **Optimal-first, vault-aligned:** Use linked notes as context, never as a ceiling. Adapt tactics to `Learner Profile.md`.
 - **Source grounding:** For `strict` or `guided` with `sources:`, read/fetch the actual source first, match its notation/claims with locators (`§3.2`, `Eq. 4`), and tag external additions `(outside source)`.
+- **Inline visuals:** When a diagram, tensor/data flow, matrix/mask table, or distribution sketch makes an idea click faster than prose, render it cleanly (use `lyceum status` / `lyceum map --format ascii` for skill maps, small aligned Unicode/ASCII or `python3 -c` plots for numeric accuracy, or Mermaid/HTML when the harness supports it).
 
 ## 1. Calibration
 1. Run 3–5 fast probes (easy → hard, one at a time, no teaching). If the learner says they're cold on a subskill, place it at `0/5` and move on.
