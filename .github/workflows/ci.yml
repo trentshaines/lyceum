@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run Python unit tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+      - name: Verify non-editable install smoke test
+        if: matrix.python-version == '3.12'
+        run: |
+          python3 -m pip install --no-deps .
+          lyceum init --new /tmp/ci-vault --with-example --install-skill all --no-default --json > /tmp/ci-init.json
+          lyceum lint --vault /tmp/ci-vault
+          test -f /tmp/ci-vault/.obsidian/plugins/lyceum/main.js
+          test -f /tmp/ci-vault/.claude/skills/lyceum-learn/SKILL.md
+
+  obsidian-plugin:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: obsidian-plugin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: obsidian-plugin/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Run plugin tests
+        run: npm test
+      - name: Build plugin
+        run: npm run build
