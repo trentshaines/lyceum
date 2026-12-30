@@ -91,11 +91,13 @@ Your existing evergreen notes stay untouched — Skill Cards link to them cleanl
 
 ## Core Design
 
+*(See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design principles, primitives, and modularity boundaries.)*
+
 - **Adaptive `teach ↔ drill` + faithful Jane Street Socratic:**
   - `lyceum-default.md` calibrates quickly, explains concisely at `L0–L1` (`teach`), and requires strict unprompted Socratic checks (`drill`) to earn `L3–L5`.
   - `jane-street-socratic.md` preserves Jane Street's strict original Socratic rules verbatim on Lyceum plumbing.
-  - `anki-recall.md` runs brisk spaced reviews once mastered (or set `review_policy: none` for learn-only skills). Missing a review drops mastery and hands back to learning automatically.
-- **Configurable & learns alongside you (`Learning/Learner Profile.md`):** Configure `teach_vs_drill`, `interactive_coding`, `learn_while_coding`, `grounding`, and `curriculum_style` directly in Markdown; any preference set to `ask` is gathered just-in-time, and durable patterns can be saved globally or on specific topic nodes in your graph.
+  - `anki-recall.md` runs brisk spaced reviews when opted in (spaced repetition is off by default so active learning stays guilt-free; enable per skill, via `--priority maintain`, or vault-wide with `lyceum prefs --set review_policy=anki-recall`).
+- **Declarative preferences (`lyceum prefs`):** Manage vault defaults (`Config.md`) and learning style (`Learner Profile.md` — `grounding`, `curriculum_style`, `interactive_coding`, `learn_while_coding`) through one validated CLI; preferences set to `ask` are gathered just-in-time, and durable patterns can be saved globally or on specific topic nodes.
 - **Arbitrary-depth skill graph:** Connect skills with `part_of:` (multi-parent containment at any depth), `depends_on:` (prerequisites), and `related:` (lateral links), with fail-fast cycle/link checks and curation linting (`lyceum lint`).
 - **Source grounding:** Attach papers, essays, textbooks, or clipped vault notes (`sources:`) with `grounding: strict | guided | open` so the tutor reads and cites the actual source.
 - **Anki-grade scheduling:** Transparent `ladder` (`1, 3, 7, 21, 60`d default) or pure-Python **`fsrs`**, optional implicit prerequisite credit (FIRe), and deadline compression.
@@ -122,7 +124,8 @@ You rarely need to run these directly — your agent calls them atomically (`--v
 | `lyceum promote <skill> <subskill>` | Split a subskill into its own Skill Card (`--direction part\|child\|prereq`, `--reason`) |
 | `lyceum merge <source> <target>` | Merge two Skill Cards and rewire all incoming links (`--reason`) |
 | `lyceum lint` | Check cycles, broken links, subskill bloat, domain drift, and redundant edges |
-| `lyceum map` | Regenerate `Study Map.md`, `Study Map.canvas`, and `Roadmaps/*.md` |
+| `lyceum map [--around <skill> \| --format ascii]` | Render a 1-hop ego-graph, layered ASCII DAG, or regenerate `Study Map.md` / `.canvas` / `Roadmaps/*.md` |
+| `lyceum prefs [--setup] [--set k=v]` | Inspect or atomically update preferences across `Config.md` and `Learner Profile.md` |
 | `lyceum history [skill]` / `lyceum stats` | Inspect `events.jsonl`, retention rate, streak, and hardest skills |
 | `lyceum timeline [--as-of YYYY-MM-DD]` | Reconstruct the full Skill Graph at any historical date |
 | `lyceum share <skill> \| --policy <name>` | Share skill(s) or a learning policy as a GitHub Gist (`--gist`) or single Markdown file (`--out`) |

@@ -1,6 +1,6 @@
 # Custom Learning Policies, Sharing & Contributing
 
-You don't need to fork Lyceum to experiment with new teaching methods or share curricula — policies and packs are plain Markdown files that load and share directly through the CLI.
+You don't need to fork Lyceum to experiment with new teaching methods or share curricula — policies and packs are plain Markdown files that load and share directly through the CLI. See [ARCHITECTURE.md](ARCHITECTURE.md) for the core principles and modularity boundaries.
 
 ---
 
