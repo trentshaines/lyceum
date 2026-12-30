@@ -72,7 +72,7 @@ def render_skill_ascii(card: SkillCard, focus: str | None = None) -> str:
 
 def _skill_glyph_and_note(graph: SkillGraph, card: SkillCard, today: dt.date) -> tuple[str, str]:
     if card.priority == "parked" or card.status == "parked":
-        return "◇", "parked"
+        return "·", "parked"
     if graph.is_umbrella(card.title):
         ch_cnt = len(graph.children.get(card.title, []))
         return "◈", f"group ({ch_cnt})"
@@ -82,22 +82,22 @@ def _skill_glyph_and_note(graph: SkillGraph, card: SkillCard, today: dt.date) ->
         note = "due today" if days == 0 else f"overdue {days}d"
         if card.priority == "maintain":
             note += " · maintain"
-        return "◉", note
+        return "!", note
     blockers = graph.blocking_prereqs(card.title)
     if blockers:
         short = blockers[0] if len(blockers[0]) <= 24 else blockers[0][:23] + "…"
         extra = f" +{len(blockers)-1}" if len(blockers) > 1 else ""
-        return "◌", f"blocked ← {short}{extra}"
+        return "·", f"needs {short}{extra}"
     if card.mastery >= card.target_level:
         nxt = f"next {card.next_review.isoformat()}" if card.next_review else "mastered"
-        return "●", nxt
+        return "✓", nxt
     if card.priority == "maintain":
         nxt = f"maintain · next {card.next_review.isoformat()}" if card.next_review else "maintain"
-        return ("◐" if card.progress_pct > 0 else "○"), nxt
+        return "▶", nxt
     if card.progress_pct > 0:
         nxt = f"next {card.next_review.isoformat()}" if card.next_review else "ready"
-        return "◐", nxt
-    return "○", "ready"
+        return "▶", nxt
+    return "▶", "ready"
 
 
 def render_status_tree_ascii(
@@ -172,7 +172,86 @@ def render_status_tree_ascii(
             _emit_node(r, "", idx == len(roots) - 1)
 
     lines.append("")
-    lines.append("Legend: ◉ due  ○ ready  ◐ active  ● mastered  ◌ blocked  ◇ parked")
+    lines.append("! due   ▶ ready   ✓ mastered   · locked/parked")
+    return "\n".join(lines)
+
+
+def render_ascii_around(
+    graph: SkillGraph,
+    skill_title: str,
+    *,
+    today: dt.date | None = None,
+) -> str:
+    """Render a compact 1-hop local ego-graph around a single skill (scales to any KG size)."""
+    today = today or dt.date.today()
+    card = graph.resolve(skill_title)
+    if not card:
+        raise KeyError(f"Skill not found: {skill_title}")
+
+    lines: list[str] = []
+    parents = graph.parents.get(card.title, [])
+    prereqs = graph.prereqs.get(card.title, [])
+    unlocks = graph.unlocks.get(card.title, [])
+    children = graph.children.get(card.title, [])
+    related = graph.related_skills.get(card.title, [])
+
+    if parents:
+        lines.append(f"Part of: {' · '.join(parents)}")
+        lines.append("")
+
+    if prereqs:
+        lines.append("Prerequisites:")
+        for idx, dep in enumerate(prereqs):
+            c = graph.skills[dep]
+            glyph, note = _skill_glyph_and_note(graph, c, today)
+            pct = graph.effective_progress_pct(dep)
+            branch = "└─" if idx == len(prereqs) - 1 else "├─"
+            shown = dep if len(dep) <= 38 else dep[:37] + "…"
+            lines.append(f"  {branch} {glyph} {shown:<38} [{ascii_pct_bar(pct)}] {pct:>3}%  {note}")
+        lines.append("       │")
+        lines.append("       ▼")
+
+    glyph, note = _skill_glyph_and_note(graph, card, today)
+    pct = graph.effective_progress_pct(card.title)
+    focus_body = f" {glyph} {card.title} ({card.domain})  [{ascii_pct_bar(pct)}] {pct:>3}% "
+    w = len(focus_body)
+    lines.append(f"╔{'═' * w}╗")
+    lines.append(f"║{focus_body}║  {note}")
+    lines.append(f"╚{'═' * w}╝")
+
+    if unlocks:
+        lines.append("       │")
+        lines.append("       ▼")
+        lines.append("Unlocks:")
+        for idx, u in enumerate(unlocks):
+            c = graph.skills[u]
+            ug, unote = _skill_glyph_and_note(graph, c, today)
+            upct = graph.effective_progress_pct(u)
+            branch = "└─" if idx == len(unlocks) - 1 else "├─"
+            shown = u if len(u) <= 38 else u[:37] + "…"
+            lines.append(f"  {branch} {ug} {shown:<38} [{ascii_pct_bar(upct)}] {upct:>3}%  {unote}")
+
+    if children:
+        lines.append("")
+        lines.append("Contains:")
+        for idx, ch in enumerate(children):
+            c = graph.skills[ch]
+            cg, cnote = _skill_glyph_and_note(graph, c, today)
+            cpct = graph.effective_progress_pct(ch)
+            branch = "└─" if idx == len(children) - 1 else "├─"
+            shown = ch if len(ch) <= 38 else ch[:37] + "…"
+            lines.append(f"  {branch} {cg} {shown:<38} [{ascii_pct_bar(cpct)}] {cpct:>3}%  {cnote}")
+
+    if related:
+        lines.append("")
+        lines.append("Related (lateral):")
+        for r in related:
+            c = graph.skills[r]
+            rpct = graph.effective_progress_pct(r)
+            lines.append(f"  ┄┄ {r} [{c.domain}] ({rpct}%)")
+
+    lines.append("")
+    lines.append("! due   ▶ ready   ✓ mastered   · locked/parked")
     return "\n".join(lines)
 
 
@@ -233,6 +312,8 @@ def render_ascii_dag(
         if layer < max_layer:
             lines.append("        │")
             lines.append("        ▼")
+    lines.append("")
+    lines.append("! due   ▶ ready   ✓ mastered   · locked/parked")
     return "\n".join(lines)
 
 

@@ -18,9 +18,12 @@ from lyceum.policies import resolve_policy
 from lyceum.render import (
     MAP_END,
     MAP_START,
+    render_ascii_around,
+    render_ascii_dag,
     render_canvas_dict,
     render_mermaid_dag,
     render_skill_ascii,
+    render_status_tree_ascii,
 )
 from lyceum.revlog import compute_stats, read_events, snapshot_at
 from lyceum.scan import scan_vault_notes
@@ -960,6 +963,43 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
                     os.environ.pop("LYCEUM_CACHE", None)
                 else:
                     os.environ["LYCEUM_CACHE"] = old_cache
+
+    def test_ascii_status_around_and_dag_visuals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Vault"
+            init_vault(root, mode="new", with_example=True, install_skills=[], vendor_script=False)
+            cfg = VaultConfig.load(root)
+            create_skill(
+                cfg,
+                "FlashAttention",
+                domain="ML Systems",
+                depends_on=["KV Cache"],
+                related=["Attention Mechanism"],
+            )
+            graph = SkillGraph.load(cfg)
+
+            status_txt = render_status_tree_ascii(graph, list(graph.skills.values()), today=dt.date(2026, 6, 1))
+            self.assertIn("▶ Attention Mechanism", status_txt)
+            self.assertIn("· KV Cache", status_txt)
+            self.assertIn("! due   ▶ ready   ✓ mastered   · locked/parked", status_txt)
+
+            around_txt = render_ascii_around(graph, "KV Cache", today=dt.date(2026, 6, 1))
+            self.assertIn("Prerequisites:", around_txt)
+            self.assertIn("Attention Mechanism", around_txt)
+            self.assertIn("╔══", around_txt)
+            self.assertIn("Unlocks:", around_txt)
+            self.assertIn("FlashAttention", around_txt)
+
+            dag_txt = render_ascii_dag(graph, domain="ML Systems", today=dt.date(2026, 6, 1))
+            self.assertIn("Foundations", dag_txt)
+            self.assertIn("Layer 1", dag_txt)
+            self.assertIn("! due   ▶ ready   ✓ mastered   · locked/parked", dag_txt)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["map", "--around", "KV Cache", "--vault", str(root)])
+            self.assertEqual(rc, 0)
+            self.assertIn("FlashAttention", buf.getvalue())
 
 
 if __name__ == "__main__":

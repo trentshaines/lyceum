@@ -16,6 +16,7 @@ from .models import VaultConfig
 from .plugins import RENDERER_GROUP, SCHEDULER_GROUP, discover_plugins
 from .render import (
     BUILTIN_RENDERERS,
+    render_ascii_around,
     render_ascii_dag,
     render_canvas_dict,
     render_mermaid_dag,
@@ -341,8 +342,10 @@ def _cmd_record(args: argparse.Namespace) -> int:
 def _cmd_map(args: argparse.Namespace) -> int:
     cfg = VaultConfig.load(_find_vault_root(args.vault))
     graph = SkillGraph.load(cfg)
-    if args.stdout or args.format == "ascii":
-        if args.format == "canvas":
+    if args.stdout or args.format == "ascii" or args.around:
+        if args.around:
+            print(render_ascii_around(graph, args.around))
+        elif args.format == "canvas":
             print(json.dumps(render_canvas_dict(graph, domain=args.domain), indent=2))
         elif args.format == "ascii":
             print(render_ascii_dag(graph, domain=args.domain, under=args.under))
@@ -787,6 +790,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_map = sub.add_parser("map", parents=[common], help="Regenerate Study Map.md (Mermaid), Study Map.canvas, or print an ASCII DAG")
     s_map.add_argument("--domain", help="Scope stdout map to a single domain")
     s_map.add_argument("--under", help="Scope ASCII map to descendants under a parent node")
+    s_map.add_argument("--around", help="Print a compact 1-hop local ego-graph around one skill")
     s_map.add_argument("--format", choices=["mermaid", "canvas", "ascii"], help="Limit to a single renderer (ascii prints to stdout)")
     s_map.add_argument("--stdout", action="store_true", help="Print map to stdout without writing files")
     s_map.set_defaults(func=_cmd_map)
