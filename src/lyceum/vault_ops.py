@@ -308,7 +308,7 @@ def build_setup_checklist(
             "status": "action_needed" if profile_needs_fill else "ok",
             "check": "Preferences & Learner Profile walkthrough",
             "fix_hint": (
-                "Walk the user briefly through the setup preferences (background/focus, whether to enable spaced repetition by default + scheduler, and teach-vs-drill style) using `lyceum prefs --setup --json`, then save their choices atomically via `lyceum prefs --set <key>=<value> --strong \"...\" --building \"...\"`."
+                "Walk the user briefly through the setup preferences (background/focus, whether to enable spaced repetition by default + scheduler, and default tutoring policy) using `lyceum prefs --setup --json`, then save their choices atomically via `lyceum prefs --set <key>=<value> --strong \"...\" --building \"...\"`."
                 if profile_needs_fill
                 else "Learner Profile is personalized. Run `lyceum prefs` anytime to inspect or adjust preferences."
             ),

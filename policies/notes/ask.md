@@ -1,6 +1,7 @@
 ---
 policy_type: notes
 name: ask
+description: "Propose evergreen note edits at natural breaks; never overwrite silently"
 ---
 
 # Note-Taking Policy: Ask (Default)

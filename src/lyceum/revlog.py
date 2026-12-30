@@ -29,9 +29,13 @@ class ReviewEvent:
     next_review: str | None
     interval: int | None
     policy: str
+    policy_hash: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if data.get("policy_hash") is None:
+            data.pop("policy_hash", None)
+        return data
 
 
 def append_event(revlog_path: Path, event: ReviewEvent) -> None:

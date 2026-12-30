@@ -1,6 +1,7 @@
 ---
 policy_type: notes
 name: auto
+description: "Draft and refine linked evergreen notes automatically as insights are earned"
 ---
 
 # Note-Taking Policy: Auto

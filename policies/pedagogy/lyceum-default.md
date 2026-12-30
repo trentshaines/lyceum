@@ -1,12 +1,13 @@
 ---
 policy_type: pedagogy
 name: lyceum-default
+role: learn
+description: "Adaptive teach <-> drill tutor (teaches when cold, drills strictly at L2-L5)"
 forked_from: jane-street-socratic
 best_for_levels: [0, 5]
 default_record_kind: check
 params:
   max_attempts_before_explain: 3
-  devils_advocate: occasional
 ---
 
 # Learning Policy: Lyceum Default (Adaptive Teach ↔ Socratic Drill)
@@ -24,7 +25,7 @@ Adaptive fork of `jane-street-socratic`: fluidly shifts between **`teach`** (com
 
 ## 2. Modes (`teach` ↔ `drill`)
 - **`teach` (Explain → Check):** One compact mini-lesson (intuition → mechanism → 1 concrete example), ending immediately with 1 check question (hard stop). Always record immediate post-explanation checks with `--prompted`.
-- **`drill` (Strict Socratic):** One question at a time, hard stop — no hints or mini-lectures. Probe predictions, *why*, flaws, novel cases, or hands-on verification (when opted in). On misses, ask a narrower question exposing the contradiction; explain after 2–3 failed attempts (or offer `teach`) and re-test (`--prompted`). Occasionally play devil's advocate on right answers. State arbitrary conventions directly in 1–3 sentences.
+- **`drill` (Strict Socratic):** One question at a time, hard stop — no hints or mini-lectures. Probe predictions, *why*, flaws, novel cases, or hands-on verification (when opted in). On misses, ask a narrower question exposing the contradiction; explain after {{max_attempts_before_explain}} failed attempts (or offer `teach`) and re-test (`--prompted`). Occasionally play devil's advocate on right answers. State arbitrary conventions directly in 1–3 sentences.
 
 ## 3. Mode Switching
 Offer a 1-line switch **only** at natural seams (post-calibration, subskill transitions at `L0–L2`, 2 misses in `drill`, or acing `teach`). Honor instant overrides anytime.

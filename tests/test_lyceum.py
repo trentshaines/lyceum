@@ -206,7 +206,9 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             self.assertEqual(pol.learning_policy, "lyceum-default")
             self.assertEqual(pol.best_for_levels, [0, 5])
             self.assertEqual(pol.default_record_kind, "check")
-            self.assertEqual(pol.params["devils_advocate"], "occasional")
+            self.assertEqual(pol.params["max_attempts_before_explain"], 3)
+            self.assertIn("explain after 3 failed attempts", pol.pedagogy_body)
+            self.assertNotIn("{{max_attempts_before_explain}}", pol.pedagogy_body)
             self.assertEqual(cfg.checks_to_advance, 2)
             self.assertTrue(cfg.require_unprompted)
 
@@ -216,12 +218,15 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             self.assertEqual(js_pol.learning_policy, "jane-street-socratic")
             self.assertIn("Jane Street Socratic (Original)", js_pol.pedagogy_body)
 
-            # Verify another pedagogy has clean policy-local params (no leaked Jane Street fields)
+            # Verify another pedagogy renders {{param}} cleanly & keeps policy-local params
             anki_card = create_skill(cfg, "Vocab", domain="General", learn_policy="anki-recall", review_policy="anki-recall")
             anki_pol = resolve_policy(cfg, anki_card)
             self.assertEqual(anki_pol.default_record_kind, "review")
             self.assertEqual(anki_pol.best_for_levels, [2, 5])
-            self.assertTrue(anki_pol.params["vary_wording"])
+            self.assertEqual(anki_pol.params["max_cards_per_burst"], 10)
+            self.assertIn("up to 10 overdue skills", anki_pol.pedagogy_body)
+            self.assertNotIn("{{max_cards_per_burst}}", anki_pol.pedagogy_body)
+            self.assertIsNotNone(anki_pol.policy_hash)
             self.assertNotIn("devils_advocate", anki_pol.params)
 
             # Diagnostic placement at 3/5
@@ -1022,7 +1027,22 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
             checklist_by_id = {c["id"]: c for c in init_res["setup_checklist"]}
             self.assertIn("preferences_and_profile", checklist_by_id)
             setup_keys = [p["key"] for p in checklist_by_id["preferences_and_profile"]["setup_preferences"]]
-            self.assertEqual(setup_keys, ["default_review_policy", "scheduler", "teach_vs_drill"])
+            self.assertEqual(setup_keys, ["review_policy", "scheduler", "learn_policy"])
+
+            # Drop a custom learn policy with role/description/{{param}} -> auto-discovered by lyceum prefs!
+            cfg0 = VaultConfig.load(root)
+            (cfg0.policies_path / "pedagogy" / "feynman-drill.md").write_text(
+                "---\n"
+                "policy_type: pedagogy\n"
+                "name: feynman-drill\n"
+                "role: learn\n"
+                'description: "Explain simply, then probe gaps"\n'
+                "params:\n"
+                "  max_attempts_before_explain: 2\n"
+                "---\n"
+                "# Feynman Drill\nExplain after {{max_attempts_before_explain}} misses.\n",
+                encoding="utf-8",
+            )
 
             # Inspect via CLI (--setup --json)
             buf = io.StringIO()
@@ -1031,10 +1051,15 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
             self.assertEqual(rc, 0)
             data = json.loads(buf.getvalue())
             by_key = {p["key"]: p for p in data["preferences"]}
-            self.assertEqual(by_key["default_review_policy"]["value"], "none")
-            self.assertEqual(by_key["teach_vs_drill"]["value"], "adaptive")
+            self.assertEqual(by_key["review_policy"]["value"], "none")
+            self.assertEqual(by_key["learn_policy"]["value"], "lyceum-default")
+            learn_opts = {o["value"]: o["description"] for o in by_key["learn_policy"]["options"]}
+            self.assertEqual(learn_opts["feynman-drill"], "Explain simply, then probe gaps")
+            self.assertNotIn("anki-recall", learn_opts)  # role: review stays out of learn_policy
+            rev_opts = {o["value"] for o in by_key["review_policy"]["options"]}
+            self.assertNotIn("feynman-drill", rev_opts)  # role: learn stays out of review_policy
 
-            # Atomically set config + profile prefs + background + override
+            # Atomically set config + profile prefs + background + override (including default_* alias)
             buf2 = io.StringIO()
             with redirect_stdout(buf2):
                 rc2 = cli_main(
@@ -1047,7 +1072,7 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
                         "--set",
                         "scheduler=fsrs",
                         "--set",
-                        "teach_vs_drill=strict-drill",
+                        "learn_policy=feynman-drill",
                         "--set",
                         "grounding=strict",
                         "--strong",
@@ -1064,9 +1089,20 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
             cfg = VaultConfig.load(root)
             self.assertEqual(cfg.default_review_policy, "anki-recall")
             self.assertEqual(cfg.scheduler, "fsrs")
+            self.assertEqual(cfg.default_learn_policy, "feynman-drill")
             self.assertEqual(cfg.default_grounding, "strict")
+            pol = resolve_policy(cfg)
+            self.assertIn("Explain after 2 misses.", pol.pedagogy_body)
+            self.assertIsNotNone(pol.policy_hash)
+
+            # Policy hash is logged into events.jsonl for empirical version tracking
+            c = create_skill(cfg, "Vectors", domain="Math", subskills=["Dot product"])
+            record_attempt(c, cfg, passed=True, today=dt.date(2026, 6, 1), subskill_name="Dot product", set_level=2)
+            ev = read_events(cfg.revlog_path, skill="Vectors")[-1]
+            self.assertEqual(ev["policy"], "feynman-drill")
+            self.assertEqual(ev["policy_hash"], pol.policy_hash)
+
             ptxt = cfg.learner_profile_path.read_text(encoding="utf-8")
-            self.assertIn("- **`teach_vs_drill`:** `strict-drill`", ptxt)
             self.assertIn("- **`grounding`:** `strict`", ptxt)
             self.assertIn("C++, algorithms", ptxt)
             self.assertIn("LLM systems", ptxt)

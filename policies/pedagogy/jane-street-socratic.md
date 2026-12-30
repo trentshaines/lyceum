@@ -1,12 +1,11 @@
 ---
 policy_type: pedagogy
 name: jane-street-socratic
+role: learn
+description: "Faithful upstream Jane Street Socratic drilling (strict questioning from the start)"
 best_for_levels: [0, 5]
 default_record_kind: check
 upstream: https://github.com/janestreet/agent_skills/blob/master/socratic-tutor/SKILL.md
-params:
-  max_attempts_before_explain: 3
-  devils_advocate: occasional
 ---
 
 # Learning Policy: Jane Street Socratic (Original)

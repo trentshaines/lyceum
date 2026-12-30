@@ -14,7 +14,6 @@ tags: [learning, profile]
 ## Preferences
 - **Tone:** Direct, intellectually rigorous, no flattery.
 - **Notation & depth:** Prefer first-principles reasoning and concrete examples over hand-wavy analogies.
-- **`teach_vs_drill`:** `adaptive` *(options: `ask` | `adaptive` | `strict-drill` | `teach-first`)*
 - **`interactive_coding`:** `ask` *(options: `ask` | `off` | `proactive`)*
 - **`learn_while_coding`:** `explicit` *(options: `explicit` | `learning-repos` | `ask-per-repo`)*
 - **`grounding`:** `ask` *(options: `ask` | `strict` | `guided` | `open`)*

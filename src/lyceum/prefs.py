@@ -1,4 +1,11 @@
-"""Declarative preference registry and atomic read/write helpers across Config.md and Learner Profile.md."""
+"""Declarative preference registry and atomic read/write helpers across Config.md and Learner Profile.md.
+
+Dynamic discovery:
+- `learn_policy` / `review_policy` options come straight from `Learning/policies/pedagogy/*.md` (filtered by `role:`).
+- `note_policy` options come straight from `Learning/policies/notes/*.md`.
+- `scheduler` options include built-in (`ladder`, `fsrs`) plus any installed scheduler plugins.
+- Clean short keys (`learn_policy`, `review_policy`, `note_policy`) map to `Config.md` (`default_*`) with aliases accepted.
+"""
 from __future__ import annotations
 
 import re
@@ -9,6 +16,8 @@ from typing import Any
 from .assets import asset_dir
 from .frontmatter import render_markdown, split_frontmatter
 from .models import VaultConfig
+from .plugins import SCHEDULER_GROUP, discover_plugins
+from .policies import list_policy_metadata
 
 
 @dataclass(frozen=True)
@@ -18,24 +27,23 @@ class PrefSpec:
     timing: str  # "setup" | "just_in_time" | "advanced"
     default: str
     question: str
-    options: tuple[tuple[str, str], ...]
+    options: tuple[tuple[str, str], ...] = ()
+    config_attr: str | None = None  # VaultConfig field name if different from key
     depends_on: str | None = None
-    allow_custom_policy: bool = False
+    dynamic_source: str | None = None  # "learn_policy" | "review_policy" | "note_policy" | "scheduler"
 
 
 PREF_SPECS: tuple[PrefSpec, ...] = (
-    # --- Setup (asked briefly during onboarding) ---
+    # --- Setup (asked briefly during onboarding; 100% orthogonal, zero overlap) ---
     PrefSpec(
-        key="default_review_policy",
+        key="review_policy",
+        config_attr="default_review_policy",
         storage="config",
         timing="setup",
         default="none",
         question="Do you want Anki-style spaced repetition on by default after mastering skills?",
-        options=(
-            ("none", "Off by default (learn-only; opt in per skill or via --priority maintain)"),
-            ("anki-recall", "On by default (auto-schedule spaced reviews once a skill hits mastery)"),
-        ),
-        allow_custom_policy=True,
+        options=(("none", "Off by default (learn-only; opt in per skill or via --priority maintain)"),),
+        dynamic_source="review_policy",
     ),
     PrefSpec(
         key="scheduler",
@@ -47,22 +55,19 @@ PREF_SPECS: tuple[PrefSpec, ...] = (
             ("ladder", "Simple predictable intervals (1 -> 3 -> 7 -> 21 -> 60 days)"),
             ("fsrs", "Anki-grade adaptive memory model (FSRS)"),
         ),
-        depends_on="default_review_policy!=none",
+        depends_on="review_policy!=none",
+        dynamic_source="scheduler",
     ),
     PrefSpec(
-        key="teach_vs_drill",
-        storage="profile",
+        key="learn_policy",
+        config_attr="default_learn_policy",
+        storage="config",
         timing="setup",
-        default="adaptive",
-        question="How should your tutor balance teaching vs. Socratic quizzing?",
-        options=(
-            ("adaptive", "Calibrate first; teach concisely when cold (L0-L1), drill strictly once warmed up (L2-L5)"),
-            ("strict-drill", "Pure Socratic drilling from the start"),
-            ("teach-first", "Always explain concisely before quizzing"),
-            ("ask", "Ask at the start of each skill"),
-        ),
+        default="lyceum-default",
+        question="Which default tutoring policy should new skills use?",
+        dynamic_source="learn_policy",
     ),
-    # --- Just-in-time (defaults to calm/ask; collected once when relevant) ---
+    # --- Just-in-time (quiet defaults; collected once when relevant) ---
     PrefSpec(
         key="grounding",
         storage="profile",
@@ -114,30 +119,15 @@ PREF_SPECS: tuple[PrefSpec, ...] = (
         ),
     ),
     PrefSpec(
-        key="default_note_policy",
+        key="note_policy",
+        config_attr="default_note_policy",
         storage="config",
         timing="just_in_time",
         default="ask",
         question="How should Lyceum update your linked evergreen Obsidian notes?",
-        options=(
-            ("ask", "Propose edits at natural breaks; never overwrite silently"),
-            ("auto", "Draft/update linked evergreen notes automatically"),
-            ("manual", "Never touch evergreen notes; I edit them myself"),
-        ),
+        dynamic_source="note_policy",
     ),
     # --- Advanced (inspectable/configurable anytime; never interrupts setup) ---
-    PrefSpec(
-        key="default_learn_policy",
-        storage="config",
-        timing="advanced",
-        default="lyceum-default",
-        question="Which default pedagogy policy file should new skills use?",
-        options=(
-            ("lyceum-default", "Adaptive teach <-> drill tutor (default)"),
-            ("jane-street-socratic", "Faithful upstream Jane Street Socratic tutor"),
-        ),
-        allow_custom_policy=True,
-    ),
     PrefSpec(
         key="implicit_credit",
         storage="config",
@@ -152,13 +142,50 @@ PREF_SPECS: tuple[PrefSpec, ...] = (
 )
 
 PREF_BY_KEY: dict[str, PrefSpec] = {spec.key: spec for spec in PREF_SPECS}
+KEY_ALIASES: dict[str, str] = {
+    "default_review_policy": "review_policy",
+    "default_learn_policy": "learn_policy",
+    "default_note_policy": "note_policy",
+    "default_grounding": "grounding",
+}
 
 
-def _installed_pedagogy_policies(config: VaultConfig) -> list[str]:
-    ped_dir = config.policies_path / "pedagogy"
-    if not ped_dir.is_dir():
-        return []
-    return sorted(p.stem for p in ped_dir.glob("*.md"))
+def _resolve_options(config: VaultConfig, spec: PrefSpec) -> list[dict[str, str]]:
+    opts: list[dict[str, str]] = [{"value": v, "description": d} for v, d in spec.options]
+    seen = {v for v, _ in spec.options}
+
+    if spec.dynamic_source == "learn_policy":
+        for p in list_policy_metadata(config, "pedagogy"):
+            if p["role"] in {"learn", "both"} and p["name"] not in seen:
+                opts.append({"value": p["name"], "description": p["description"]})
+                seen.add(p["name"])
+        if not opts:
+            opts.append({"value": "lyceum-default", "description": "Adaptive teach <-> drill tutor (default)"})
+    elif spec.dynamic_source == "review_policy":
+        for p in list_policy_metadata(config, "pedagogy"):
+            if p["role"] in {"review", "both"} and p["name"] not in seen:
+                opts.append({"value": p["name"], "description": p["description"]})
+                seen.add(p["name"])
+    elif spec.dynamic_source == "note_policy":
+        for p in list_policy_metadata(config, "notes"):
+            if p["name"] not in seen:
+                opts.append({"value": p["name"], "description": p["description"]})
+                seen.add(p["name"])
+        if not opts:
+            opts.extend(
+                [
+                    {"value": "ask", "description": "Propose evergreen note edits at natural breaks"},
+                    {"value": "auto", "description": "Update linked evergreen notes automatically"},
+                    {"value": "manual", "description": "Never touch evergreen notes"},
+                ]
+            )
+    elif spec.dynamic_source == "scheduler":
+        for name in sorted(discover_plugins(SCHEDULER_GROUP)):
+            if name not in seen:
+                opts.append({"value": name, "description": f"Installed scheduler plugin ({name})"})
+                seen.add(name)
+
+    return opts
 
 
 def _read_profile_text(config: VaultConfig) -> str:
@@ -182,8 +209,9 @@ def _extract_profile_field(text: str, label: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def _config_value(config: VaultConfig, key: str) -> str:
-    val = getattr(config, key)
+def _config_value(config: VaultConfig, spec: PrefSpec) -> str:
+    attr = spec.config_attr or spec.key
+    val = getattr(config, attr)
     if isinstance(val, bool):
         return "true" if val else "false"
     return str(val)
@@ -192,25 +220,17 @@ def _config_value(config: VaultConfig, key: str) -> str:
 def read_preferences(config: VaultConfig, *, timing: str | None = None) -> dict[str, Any]:
     """Return structured preferences, current values, valid options, and setup walkthrough."""
     profile_text = _read_profile_text(config)
-    custom_policies = _installed_pedagogy_policies(config)
 
     items: list[dict[str, Any]] = []
     for spec in PREF_SPECS:
         if timing and spec.timing != timing:
             continue
         if spec.storage == "config":
-            current = _config_value(config, spec.key)
+            current = _config_value(config, spec)
         else:
             current = _extract_profile_pref(profile_text, spec.key) or spec.default
 
-        opts = [{"value": v, "description": d} for v, d in spec.options]
-        if spec.allow_custom_policy:
-            builtin = {"lyceum-default", "jane-street-socratic", "anki-recall"}
-            known = {v for v, _ in spec.options} | builtin
-            for cp in custom_policies:
-                if cp not in known:
-                    opts.append({"value": cp, "description": f"Custom policy ({cp}.md)"})
-
+        opts = _resolve_options(config, spec)
         items.append(
             {
                 "key": spec.key,
@@ -240,7 +260,7 @@ def read_preferences(config: VaultConfig, *, timing: str | None = None) -> dict[
             "overrides": overrides,
             "needs_personalization": "*(e.g.," in strong or "*(e.g.," in building,
         },
-        "set_command_example": "lyceum prefs --set default_review_policy=none --set teach_vs_drill=adaptive",
+        "set_command_example": "lyceum prefs --set review_policy=none --set learn_policy=lyceum-default",
     }
 
 
@@ -290,38 +310,35 @@ def set_preferences(
     override: str | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically persist preference updates to Config.md and/or Learner Profile.md."""
-    custom_policies = set(_installed_pedagogy_policies(config))
     cfg_updates: dict[str, Any] = {}
     prof_updates: dict[str, str] = {}
     applied: dict[str, str] = {}
 
     for raw_k, raw_v in updates.items():
-        key = raw_k.strip()
+        canon_key = KEY_ALIASES.get(raw_k.strip(), raw_k.strip())
         val = raw_v.strip()
-        spec = PREF_BY_KEY.get(key)
+        spec = PREF_BY_KEY.get(canon_key)
         if spec is None:
             valid_keys = ", ".join(PREF_BY_KEY.keys())
-            raise ValueError(f"Unknown preference '{key}'. Valid keys: {valid_keys}")
+            raise ValueError(f"Unknown preference '{raw_k}'. Valid keys: {valid_keys}")
 
-        allowed = {v for v, _ in spec.options}
-        if spec.allow_custom_policy:
-            allowed |= custom_policies
-        val_norm = val.lower() if key != "default_learn_policy" and key != "default_review_policy" else val.strip()
-        if val_norm.lower() in {"true", "false"} and key == "implicit_credit":
-            val_norm = val_norm.lower()
+        opts = _resolve_options(config, spec)
+        allowed = {o["value"] for o in opts}
+        val_norm = val if spec.dynamic_source in {"learn_policy", "review_policy", "note_policy"} else val.lower()
 
         if val_norm not in allowed:
             raise ValueError(
-                f"Invalid value '{val}' for '{key}'. Allowed: {', '.join(sorted(allowed))}"
+                f"Invalid value '{val}' for '{canon_key}'. Allowed: {', '.join(sorted(allowed))}"
             )
 
         if spec.storage == "config":
-            cfg_updates[key] = (val_norm == "true") if key == "implicit_credit" else val_norm
+            cfg_key = spec.config_attr or spec.key
+            cfg_updates[cfg_key] = (val_norm == "true") if canon_key == "implicit_credit" else val_norm
         else:
-            prof_updates[key] = val_norm
-            if key == "grounding" and val_norm in {"strict", "guided", "open"}:
+            prof_updates[canon_key] = val_norm
+            if canon_key == "grounding" and val_norm in {"strict", "guided", "open"}:
                 cfg_updates["default_grounding"] = val_norm
-        applied[key] = val_norm
+        applied[canon_key] = val_norm
 
     updated_files: list[str] = []
     if cfg_updates:
@@ -334,7 +351,7 @@ def set_preferences(
         text = _read_profile_text(config)
         for k, v in prof_updates.items():
             spec = PREF_BY_KEY[k]
-            hint = " | ".join(f"`{opt}`" for opt, _ in spec.options)
+            hint = " | ".join(f"`{o['value']}`" for o in _resolve_options(config, spec))
             text = _upsert_profile_bullet(text, k, v, hint)
         if strong_foundations is not None:
             text = _upsert_profile_label(text, "Strong foundations", strong_foundations.strip())
@@ -380,10 +397,10 @@ def render_preferences_text(data: dict[str, Any], *, setup_only: bool = False) -
         lines.append(f"── {heading} " + "─" * max(4, 52 - len(heading)))
         for p in items:
             dep = f"  (when {p['depends_on']})" if p.get("depends_on") else ""
-            lines.append(f"  {p['key']:<22} = {p['value']}{dep}")
+            lines.append(f"  {p['key']:<18} = {p['value']}{dep}")
             for opt in p["options"]:
                 mark = "●" if opt["value"] == p["value"] else "○"
-                lines.append(f"      {mark} {opt['value']:<18} {opt['description']}")
+                lines.append(f"      {mark} {opt['value']:<20} {opt['description']}")
 
     lines.append("")
     lines.append("Set any option: lyceum prefs --set <key>=<value> [--strong \"...\"] [--building \"...\"]")

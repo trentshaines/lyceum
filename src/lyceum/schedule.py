@@ -9,6 +9,7 @@ from typing import Any, Protocol
 from .dag import SkillGraph
 from .models import SkillCard, Subskill, VaultConfig
 from .plugins import SCHEDULER_GROUP, load_plugin
+from .policies import resolve_policy
 from .revlog import ReviewEvent, append_event
 
 
@@ -418,6 +419,7 @@ def record_attempt(
     if log_event:
         kind = "diagnostic" if set_level is not None else ("review" if is_review else "check")
         result_str = "placed" if set_level is not None else ("pass" if passed else "fail")
+        pol = resolve_policy(config, card)
         append_event(
             config.revlog_path,
             ReviewEvent(
@@ -437,6 +439,7 @@ def record_attempt(
                 next_review=card.next_review.isoformat() if card.next_review else None,
                 interval=card.review_interval,
                 policy=card.active_policy,
+                policy_hash=pol.policy_hash,
             ),
         )
 

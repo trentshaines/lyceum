@@ -14,6 +14,8 @@ Drop a file like `Learning/policies/pedagogy/feynman-drill.md`:
 ---
 policy_type: pedagogy
 name: feynman-drill
+role: learn
+description: "Explain simply as if teaching a sharp peer, then probe gaps"
 best_for_levels: [0, 5]
 default_record_kind: check
 params:
@@ -23,11 +25,13 @@ params:
 # Learning Policy: Feynman Teach-Back
 
 1. Ask the learner to explain the concept simply as if teaching a sharp peer, with one concrete example.
-2. Spot the exact point where hand-waving or hidden assumptions appear and probe just that gap.
+2. Spot the exact point where hand-waving or hidden assumptions appear and probe just that gap (explain directly after {{max_attempts_before_explain}} failed attempts).
 3. Keep each turn short (1 question at a time) and record checks with `lyceum record "<Skill>" --subskill "<Sub>" --result pass|fail [--prompted] [--edge-case]`.
 ```
 
-Attach it to any skill (or set `default_learn_policy: feynman-drill` in `Learning/Config.md`):
+Any `{{param}}` placeholder in the Markdown body is rendered automatically from `params:` before the agent sees it, and `role` (`learn` | `review` | `both`) + `description` make the policy appear automatically in `lyceum prefs`.
+
+Attach it to any skill (or make it your default with `lyceum prefs --set learn_policy=feynman-drill`):
 
 ```bash
 lyceum update "<Skill>" --learn-policy feynman-drill

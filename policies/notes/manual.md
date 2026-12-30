@@ -1,6 +1,7 @@
 ---
 policy_type: notes
 name: manual
+description: "Never touch evergreen notes; track mastery metadata only"
 ---
 
 # Note-Taking Policy: Manual
