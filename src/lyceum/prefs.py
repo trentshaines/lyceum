@@ -205,7 +205,8 @@ def read_preferences(config: VaultConfig, *, timing: str | None = None) -> dict[
 
         opts = [{"value": v, "description": d} for v, d in spec.options]
         if spec.allow_custom_policy:
-            known = {v for v, _ in spec.options}
+            builtin = {"lyceum-default", "jane-street-socratic", "anki-recall"}
+            known = {v for v, _ in spec.options} | builtin
             for cp in custom_policies:
                 if cp not in known:
                     opts.append({"value": cp, "description": f"Custom policy ({cp}.md)"})
