@@ -14,6 +14,7 @@ from .context import build_context
 from .dag import SkillGraph
 from .models import VaultConfig
 from .plugins import RENDERER_GROUP, SCHEDULER_GROUP, discover_plugins
+from .policies import create_policy, list_policy_metadata
 from .prefs import read_preferences, render_preferences_text, set_preferences
 from .render import (
     BUILTIN_RENDERERS,
@@ -324,6 +325,7 @@ def _cmd_record(args: argparse.Namespace) -> int:
         rating=args.rating,
         is_review=args.review,
         set_level=args.set_level,
+        force=args.force,
         graph=graph,
     )
     card.save()
@@ -648,8 +650,10 @@ def _cmd_prefs(args: argparse.Namespace) -> int:
 
 def _cmd_policies(args: argparse.Namespace) -> int:
     cfg = VaultConfig.load(_find_vault_root(args.vault))
-    ped = sorted(p.stem for p in (cfg.policies_path / "pedagogy").glob("*.md")) if (cfg.policies_path / "pedagogy").is_dir() else []
-    notes = sorted(p.stem for p in (cfg.policies_path / "notes").glob("*.md")) if (cfg.policies_path / "notes").is_dir() else []
+    ped_meta = list_policy_metadata(cfg, "pedagogy")
+    note_meta = list_policy_metadata(cfg, "notes")
+    ped = [p["name"] for p in ped_meta]
+    notes = [p["name"] for p in note_meta]
     schedulers = sorted(set(BUILTIN_SCHEDULERS) | set(discover_plugins(SCHEDULER_GROUP)))
     renderers = sorted(set(BUILTIN_RENDERERS) | set(discover_plugins(RENDERER_GROUP)))
     data = {
@@ -662,17 +666,67 @@ def _cmd_policies(args: argparse.Namespace) -> int:
         "renderers": cfg.renderers,
         "pedagogy_policies": ped,
         "note_policies": notes,
+        "pedagogy_details": ped_meta,
+        "note_details": note_meta,
         "available_schedulers": schedulers,
         "available_renderers": renderers,
     }
-    text = (
-        f"Pedagogy policies (learn: {cfg.default_learn_policy}, review: {cfg.default_review_policy}): {', '.join(ped) or '(none)'}\n"
-        f"Note policies     (default: {cfg.default_note_policy}): {', '.join(notes) or '(none)'}\n"
-        f"Grounding default: {cfg.default_grounding} (strict | guided | open)\n"
-        f"Scheduler:         {cfg.scheduler} (available: {', '.join(schedulers)}; implicit_credit: {cfg.implicit_credit})\n"
-        f"Renderers:         {', '.join(cfg.renderers)} (available: {', '.join(renderers)})"
+    lines = [f"Pedagogy policies (default learn: {cfg.default_learn_policy}, review: {cfg.default_review_policy}):"]
+    if ped_meta:
+        for p in ped_meta:
+            lo, hi = p["best_for_levels"]
+            lines.append(f"  - {p['name']:<22} [{p['role']:<6} L{lo}-L{hi}]  {p['description']}")
+    else:
+        lines.append("  (none)")
+    lines.append(f"\nNote policies (default: {cfg.default_note_policy}):")
+    if note_meta:
+        for p in note_meta:
+            lines.append(f"  - {p['name']:<22} {p['description']}")
+    else:
+        lines.append("  (none)")
+    lines.append(f"\nGrounding default: {cfg.default_grounding} (strict | guided | open)")
+    lines.append(f"Scheduler:         {cfg.scheduler} (available: {', '.join(schedulers)}; implicit_credit: {cfg.implicit_credit})")
+    lines.append(f"Renderers:         {', '.join(cfg.renderers)} (available: {', '.join(renderers)})")
+    _emit(data, args.json, "\n".join(lines))
+    return 0
+
+
+def _cmd_policy(args: argparse.Namespace) -> int:
+    cfg = VaultConfig.load(_find_vault_root(args.vault))
+    if args.policy_action != "new":
+        raise ValueError(f"Unknown policy action: {args.policy_action}")
+
+    levels: tuple[int, int] | None = None
+    if args.levels:
+        parts = args.levels.replace("..", "-").split("-")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid --levels '{args.levels}'. Expected format like 0-5 or 0-2.")
+        levels = (int(parts[0]), int(parts[1]))
+
+    body_text = args.body
+    if args.body_file:
+        body_text = Path(args.body_file).expanduser().read_text(encoding="utf-8")
+
+    res = create_policy(
+        cfg,
+        args.name,
+        kind=args.kind,
+        role=args.role,
+        description=args.description,
+        best_for_levels=levels,
+        from_policy=args.from_policy,
+        body=body_text,
+        overwrite=args.overwrite,
     )
-    _emit(data, args.json, text)
+    if args.set_default:
+        pref_key = "note_policy" if args.kind == "notes" else ("review_policy" if res["role"] == "review" else "learn_policy")
+        set_preferences(cfg, {pref_key: res["name"]})
+        res["set_default"] = pref_key
+
+    msg = f"Created {res['kind']} policy '{res['name']}' (hash: {res['policy_hash']}): {res['path']}"
+    if res.get("set_default"):
+        msg += f"\nSet as vault default ({res['set_default']}={res['name']})."
+    _emit(res, args.json, msg)
     return 0
 
 
@@ -805,8 +859,9 @@ def build_parser() -> argparse.ArgumentParser:
     s_rec.add_argument("--subskill", help="Specific inline subskill name")
     s_rec.add_argument("--result", choices=["pass", "fail"], help="Outcome of the check")
     s_rec.add_argument("--rating", choices=["again", "hard", "good", "easy"], help="Anki-style rating (overrides result)")
-    s_rec.add_argument("--set-level", type=int, choices=[0, 1, 2, 3, 4, 5], help="Diagnostic baseline placement")
-    s_rec.add_argument("--prompted", action="store_true", help="Mark recall as immediately prompted (not unprompted)")
+    s_rec.add_argument("--set-level", type=int, choices=[0, 1, 2, 3, 4, 5], help="Diagnostic placement or holistic jump (0-4; 5 requires --force)")
+    s_rec.add_argument("--force", action="store_true", help="User-declared override (marks level as user-declared; required to set 5/5 directly)")
+    s_rec.add_argument("--prompted", action="store_true", help="Mark recall as immediately prompted (caps at 2/5 gist)")
     s_rec.add_argument("--edge-case", action="store_true", help="Passed adversarial/edge-case check (for Level 5)")
     s_rec.add_argument("--high-confidence", action="store_true", help="Treat pass as 'easy'")
     s_rec.add_argument("--review", action="store_true", help="Mark as a spaced review check")
@@ -922,6 +977,22 @@ def build_parser() -> argparse.ArgumentParser:
     # policies
     s_pol = sub.add_parser("policies", parents=[common], help="List available pedagogy policies, note policies, schedulers, and renderers")
     s_pol.set_defaults(func=_cmd_policies)
+
+    # policy
+    s_pol_mgmt = sub.add_parser("policy", parents=[common], help="Create or fork custom pedagogy/note policies")
+    pol_sub = s_pol_mgmt.add_subparsers(dest="policy_action", required=True)
+    s_pol_new = pol_sub.add_parser("new", parents=[common], help="Create or fork a validated Markdown policy in Learning/policies/")
+    s_pol_new.add_argument("name", help="Policy slug (e.g., feynman-drill, interview-prep)")
+    s_pol_new.add_argument("--kind", choices=["pedagogy", "notes"], default="pedagogy", help="Policy folder (default: pedagogy)")
+    s_pol_new.add_argument("--role", choices=["learn", "review", "both"], help="Pedagogy role (default: learn, or inherited from --from)")
+    s_pol_new.add_argument("--description", help="One-line description shown in `lyceum prefs` and `lyceum policies`")
+    s_pol_new.add_argument("--levels", help="Target level range, e.g. 0-2 or 0-5")
+    s_pol_new.add_argument("--from", dest="from_policy", help="Fork an existing policy (e.g., lyceum-default, fast-gist)")
+    s_pol_new.add_argument("--body", help="Markdown body instructions for the policy")
+    s_pol_new.add_argument("--body-file", help="Path to a Markdown file containing the policy body")
+    s_pol_new.add_argument("--overwrite", action="store_true", help="Overwrite an existing policy with the same name")
+    s_pol_new.add_argument("--set-default", action="store_true", help="Set this new policy as the vault default")
+    s_pol_new.set_defaults(func=_cmd_policy)
 
     return p
 

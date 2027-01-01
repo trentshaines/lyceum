@@ -21,7 +21,7 @@ Adaptive fork of `jane-street-socratic`: fluidly shifts between **`teach`** (com
 
 ## 1. Calibration
 1. Run 3–5 fast probes (easy → hard, one at a time, no teaching). If the learner says they're cold on a subskill, place it at `0/5` and move on.
-2. Record baselines (`lyceum record "<Skill>" --subskill "<Sub>" --set-level <0-5>`), show `lyceum status "<Skill>"`, and propose the starting subskill + mode in one line (default: `teach` for `L0–L1`, `drill` for `L2+`). For ongoing checks, use `lyceum record "<Skill>" --subskill "<Sub>" --result pass|fail [--prompted] [--edge-case]`.
+2. Record baselines (`lyceum record "<Skill>" --subskill "<Sub>" --set-level <0-4>`), show `lyceum status "<Skill>"`, and propose the starting subskill + mode in one line (default: `teach` for `L0–L1`, `drill` for `L2+`). `5/5` is always earned via an unprompted `--edge-case` check (only use `--set-level <N> --force` if the learner explicitly asks to self-declare without testing). For ongoing checks, use `lyceum record "<Skill>" --subskill "<Sub>" --result pass|fail [--prompted] [--edge-case]`.
 
 ## 2. Modes (`teach` ↔ `drill`)
 - **`teach` (Explain → Check):** One compact mini-lesson (intuition → mechanism → 1 concrete example), ending immediately with 1 check question (hard stop). Always record immediate post-explanation checks with `--prompted`.
@@ -32,6 +32,6 @@ Offer a 1-line switch **only** at natural seams (post-calibration, subskill tran
 
 ## 4. Mastery & Completion
 - **Rubric (`0–5`):** `0` unaware · `1` heard of it · `2` follow along · `3` with help · `4` independent · `5` teachable / edge cases.
-- **Earned levels:** `2+` independent checks including unprompted recall (`lyceum record` enforces this; `--prompted` after teaching). No credit for vague answers. No flattery.
-- **Level 5:** Survive an adversarial/edge-case check (`--edge-case`) AND explain clearly enough to teach.
+- **Earned levels:** `--prompted` checks cap at `2/5` (gist); climbing `2 → 4` requires `2+` independent checks including unprompted recall (or a holistic unprompted jump via `--set-level 3|4` when the learner demonstrates full synthesis). No credit for vague answers. No flattery.
+- **Level 5:** Never skipped via normal placement — survive an unprompted adversarial/edge-case check (`--edge-case`) AND explain clearly enough to teach.
 - **Final assessment:** Once all subskills hit `target_level`, run a mixed assessment (≥1 question per subskill + 1 integrative problem). Passing completes acquisition (and transitions to `review_policy`, if enabled).

@@ -1114,6 +1114,158 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
                 rc_bad = cli_main(["prefs", "--vault", str(root), "--set", "scheduler=bogus"])
             self.assertEqual(rc_bad, 1)
 
+    def test_evidence_tiered_mastery_user_declared_fast_gist_and_policy_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_vault(root, mode="new", install_skills=[])
+            cfg = VaultConfig.load(root)
+            today = dt.date(2026, 12, 31)
+
+            # 1. Built-in fast-gist policy installed, rendered, and surfaced in context & policies
+            self.assertTrue((root / "Learning" / "policies" / "pedagogy" / "fast-gist.md").exists())
+            card = create_skill(
+                cfg,
+                "Storage Engines",
+                domain="Databases",
+                target_level=2,
+                learn_policy="fast-gist",
+                subskills=["Disk vs RAM", "B+Trees vs LSM"],
+            )
+            graph = SkillGraph.load(cfg)
+            self.assertEqual(graph.lint(), [])
+
+            pol = resolve_policy(cfg, card)
+            self.assertEqual(pol.learning_policy, "fast-gist")
+            self.assertEqual(pol.best_for_levels, [0, 2])
+            self.assertIn("~15 minutes per skill card", pol.pedagogy_body)
+            self.assertNotIn("{{target_minutes_per_card}}", pol.pedagogy_body)
+
+            ctx = build_context(graph, "Storage Engines")
+            avail_names = {p["name"] for p in ctx["available_policies"]}
+            self.assertTrue({"fast-gist", "lyceum-default", "jane-street-socratic", "anki-recall"}.issubset(avail_names))
+
+            # 2. Tier 1 (L0 -> L2): prompted checks advance 0->1->2, then cap at 2/5
+            r1 = record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", unprompted=False)
+            self.assertEqual(r1.new_level, 1)
+            r2 = record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", unprompted=False)
+            self.assertEqual(r2.new_level, 2)
+            # Prompted checks at L2 cannot cross to L3
+            record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", unprompted=False)
+            r3 = record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", unprompted=False)
+            self.assertEqual(r3.new_level, 2)
+            self.assertIn("cap at 2/5", r3.note)
+
+            # fast-gist --set-level 2 --prompted completes target_level=2 as 'complete' (NOT 'mastered')
+            r_sub2 = record_attempt(
+                card, cfg, passed=True, today=today, subskill_name="B+Trees vs LSM", set_level=2, unprompted=False
+            )
+            self.assertEqual(r_sub2.new_level, 2)
+            self.assertEqual(card.mastery, 2)
+            self.assertEqual(card.status, "complete")
+            card.save()
+
+            ascii_card = render_skill_ascii(card)
+            self.assertIn("style: fast-gist · goal: 2/5 (gist) · status: complete", ascii_card)
+            tree_txt = render_status_tree_ascii(SkillGraph.load(cfg), list(SkillGraph.load(cfg).skills.values()), today=today)
+            self.assertIn("complete (2/5)", tree_txt)
+
+            # 3. Fluid depth on demand: unprompted checks climb past L2 even on a fast-gist card
+            record_attempt(card, cfg, passed=True, today=today, subskill_name="B+Trees vs LSM", unprompted=True)
+            r_deep = record_attempt(card, cfg, passed=True, today=today, subskill_name="B+Trees vs LSM", unprompted=True)
+            self.assertEqual(r_deep.new_level, 3)
+
+            # 4. Skip guards: prompted >2 and level 5 rejected without --force
+            with self.assertRaises(ValueError):
+                record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", set_level=3, unprompted=False)
+            with self.assertRaises(ValueError):
+                record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", set_level=5, unprompted=True)
+
+            # Holistic unprompted mid-session jump (2 -> 4) logs kind='jump'
+            r_jump = record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", set_level=4, unprompted=True)
+            self.assertEqual(r_jump.kind, "jump")
+            self.assertEqual(r_jump.new_level, 4)
+            self.assertFalse(r_jump.declared)
+
+            # Explicit --force user-declared override logs kind='user_declared', persists & renders legibly
+            buf_force = io.StringIO()
+            with redirect_stdout(buf_force):
+                rc_f = cli_main(
+                    [
+                        "record",
+                        "Storage Engines",
+                        "--vault",
+                        str(root),
+                        "--subskill",
+                        "B+Trees vs LSM",
+                        "--set-level",
+                        "5",
+                        "--force",
+                        "--today",
+                        today.isoformat(),
+                    ]
+                )
+            self.assertEqual(rc_f, 0)
+            self.assertIn("User-declared at level 5/5", buf_force.getvalue())
+            self.assertNotIn("includes user-declared", buf_force.getvalue())
+
+            reloaded = SkillGraph.load(cfg).skills["Storage Engines"]
+            b_sub = next(s for s in reloaded.subskills if s.name == "B+Trees vs LSM")
+            self.assertTrue(b_sub.declared)
+            ev_decl = read_events(cfg.revlog_path, skill="Storage Engines")[-1]
+            self.assertEqual(ev_decl["kind"], "user_declared")
+            self.assertEqual(ev_decl["result"], "declared")
+
+            # Passing an actual check clears user-declared status cleanly
+            record_attempt(reloaded, cfg, passed=True, today=today, subskill_name="B+Trees vs LSM", unprompted=True, edge_case=True)
+            reloaded.save()
+            b_sub_verified = next(s for s in SkillGraph.load(cfg).skills["Storage Engines"].subskills if s.name == "B+Trees vs LSM")
+            self.assertFalse(b_sub_verified.declared)
+            self.assertNotIn("declared:", reloaded.path.read_text(encoding="utf-8"))
+
+            # 5. CLI `lyceum policy new` (fork + set-default) & `lyceum policies` output & policy lint
+            buf_p = io.StringIO()
+            with redirect_stdout(buf_p):
+                rc_p = cli_main(
+                    [
+                        "policy",
+                        "new",
+                        "feynman-sprint",
+                        "--vault",
+                        str(root),
+                        "--from",
+                        "fast-gist",
+                        "--description",
+                        "Teach-back sprint with sharp tradeoff probes",
+                        "--levels",
+                        "0-3",
+                        "--set-default",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_p, 0)
+            p_res = json.loads(buf_p.getvalue())
+            self.assertEqual(p_res["name"], "feynman-sprint")
+            self.assertEqual(p_res["best_for_levels"], [0, 3])
+            self.assertEqual(VaultConfig.load(root).default_learn_policy, "feynman-sprint")
+
+            buf_list = io.StringIO()
+            with redirect_stdout(buf_list):
+                rc_list = cli_main(["policies", "--vault", str(root)])
+            self.assertEqual(rc_list, 0)
+            self.assertIn("feynman-sprint", buf_list.getvalue())
+            self.assertIn("Teach-back sprint with sharp tradeoff probes", buf_list.getvalue())
+
+            # Policy lint catches invalid role and unresolved {{param}}
+            bad_pol = root / "Learning" / "policies" / "pedagogy" / "broken-style.md"
+            bad_pol.write_text(
+                "---\npolicy_type: pedagogy\nname: broken-style\nrole: invalid\nbest_for_levels: [4, 2]\n---\nUse {{missing_knob}}.\n",
+                encoding="utf-8",
+            )
+            lint_msgs = [i.message for i in SkillGraph.load(VaultConfig.load(root)).lint()]
+            self.assertTrue(any("Invalid role" in m for m in lint_msgs))
+            self.assertTrue(any("Invalid best_for_levels" in m for m in lint_msgs))
+            self.assertTrue(any("missing_knob" in m for m in lint_msgs))
+
 
 if __name__ == "__main__":
     unittest.main()

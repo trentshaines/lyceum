@@ -43,15 +43,33 @@ def ascii_pct_bar(pct: int, width: int = 10) -> str:
     return ("█" * filled) + ("░" * (width - filled))
 
 
+GOAL_LABELS = {
+    1: "exposure",
+    2: "gist",
+    3: "working",
+    4: "mastery",
+    5: "teachable",
+}
+
+
 def render_skill_ascii(card: SkillCard, focus: str | None = None) -> str:
     """Render Jane Street–style ASCII progress table for one Skill Card."""
     header = f"Skill: {card.title} ({card.domain})"
     overall = f"overall: {ascii_pct_bar(card.progress_pct)} {card.progress_pct}%"
-    width = max(65, len(header) + len(overall) + 4)
+    goal_label = GOAL_LABELS.get(card.target_level, "mastery")
+    meta_line = " · ".join(
+        [
+            f"style: {card.active_policy}",
+            f"goal: {card.target_level}/5 ({goal_label})",
+            f"status: {card.status}",
+        ]
+    )
+
+    width = max(65, len(header) + len(overall) + 4, len(meta_line))
     pad = max(2, width - len(header) - len(overall))
     sep = "─" * width
 
-    lines = [f"{header}{' ' * pad}{overall}", sep]
+    lines = [f"{header}{' ' * pad}{overall}", meta_line, sep]
     if card.subskills:
         name_w = max(22, min(40, max(len(s.name) for s in card.subskills) + 2))
         for s in card.subskills:
@@ -97,7 +115,9 @@ def _skill_glyph_and_note(graph: SkillGraph, card: SkillCard, today: dt.date) ->
         nxt = f"maintain · next {card.next_review.isoformat()}" if card.next_review else "maintain"
         return "·", nxt
     if phase == "complete":
-        return "✓", "mastered"
+        if card.mastery >= 4:
+            return "✓", "mastered"
+        return "✓", f"complete ({card.mastery}/5)"
     blockers = graph.blocking_prereqs(card.title)
     if blockers:
         short = blockers[0] if len(blockers[0]) <= 24 else blockers[0][:23] + "…"

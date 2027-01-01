@@ -12,6 +12,7 @@ from .models import (
     VaultConfig,
     extract_wikilink_target,
 )
+from .policies import lint_policies
 
 
 IGNORED_DIRS = {".git", ".obsidian", ".claude", ".agent", ".trash", "node_modules", "__pycache__"}
@@ -386,5 +387,9 @@ class SkillGraph:
                         "Isolated active skill (no part_of, depends_on, unlocks, or related links).",
                     )
                 )
+
+        # Policy hygiene: validate installed pedagogy & note policies
+        for p_iss in lint_policies(self.config):
+            issues.append(LintIssue(p_iss["severity"], p_iss["skill"], p_iss["message"]))
 
         return issues

@@ -38,13 +38,14 @@ SKILL_KEY_ORDER = [
     "difficulty",
     "fail_streak",
     "checks_at_level",
+    "declared",
     "subskills",
     "tags",
     "aliases",
 ]
 
 VALID_PRIORITIES = ("high", "normal", "maintain", "parked")
-VALID_STATUSES = ("active", "queued", "parked", "mastered")
+VALID_STATUSES = ("active", "queued", "parked", "complete", "mastered")
 VALID_GROUNDINGS = ("strict", "guided", "open")
 VALID_INDEXING = ("focused", "full")
 
@@ -264,14 +265,18 @@ class Subskill:
     level: int = 0
     checks: int = 0
     unprompted: bool = False
+    declared: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "level": max(0, min(5, int(self.level))),
             "checks": max(0, int(self.checks)),
             "unprompted": bool(self.unprompted),
         }
+        if self.declared:
+            out["declared"] = True
+        return out
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Subskill":
@@ -280,6 +285,7 @@ class Subskill:
             level=max(0, min(5, int(d.get("level") or 0))),
             checks=max(0, int(d.get("checks") or 0)),
             unprompted=bool(d.get("unprompted", False)),
+            declared=bool(d.get("declared", False)),
         )
 
 
@@ -310,6 +316,7 @@ class SkillCard:
     difficulty: float | None = None
     fail_streak: int = 0
     checks_at_level: int = 0
+    declared: bool = False
     subskills: list[Subskill] = field(default_factory=list)
     tags: list[str] = field(default_factory=lambda: ["skill"])
     body: str = ""
@@ -337,6 +344,10 @@ class SkillCard:
             return round((total / (5 * len(self.subskills))) * 100)
         return round((self.mastery / 5) * 100)
 
+    @property
+    def has_declared(self) -> bool:
+        return self.declared or any(s.declared for s in self.subskills)
+
     def recompute_mastery(self) -> None:
         """Roll up overall mastery from subskills; cannot hit target_level until all subskills do."""
         if not self.subskills:
@@ -352,7 +363,7 @@ class SkillCard:
         if self.priority == "parked":
             self.status = "parked"
         elif self.mastery >= self.target_level:
-            self.status = "mastered"
+            self.status = "mastered" if self.mastery >= 4 else "complete"
         elif self.mastery == 0 and self.last_tested is None:
             self.status = "queued"
         else:
@@ -432,6 +443,7 @@ class SkillCard:
             difficulty=_opt_float(fm.get("difficulty")),
             fail_streak=max(0, int(fm.get("fail_streak") or 0)),
             checks_at_level=max(0, int(fm.get("checks_at_level") or 0)),
+            declared=bool(fm.get("declared", False)),
             subskills=subskills,
             tags=_str_list("tags") or ["skill"],
             body=body,
@@ -467,6 +479,8 @@ class SkillCard:
             "subskills": [s.to_dict() for s in self.subskills],
             "tags": self.tags,
         }
+        if self.declared:
+            fm["declared"] = True
         fm.update(self.extra)
         return fm
 
@@ -486,6 +500,7 @@ class SkillCard:
             "progress_pct": self.progress_pct,
             "priority": self.priority,
             "status": self.status,
+            "declared": self.has_declared,
             "learn_policy": self.learn_policy,
             "review_policy": self.review_policy,
             "active_policy": self.active_policy,

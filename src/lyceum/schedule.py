@@ -164,6 +164,8 @@ class RecordOutcome:
     scheduler: str
     next_review: dt.date | None
     review_interval: int | None
+    kind: str = "check"
+    declared: bool = False
     implicit_updates: list[dict[str, Any]] = field(default_factory=list)
     note: str = ""
 
@@ -175,6 +177,8 @@ class RecordOutcome:
             "new_level": self.new_level,
             "skill_mastery": self.skill_mastery,
             "checks": self.checks,
+            "kind": self.kind,
+            "declared": self.declared,
             "rating": self.rating,
             "scheduler": self.scheduler,
             "next_review": self.next_review.isoformat() if self.next_review else None,
@@ -279,10 +283,11 @@ def record_attempt(
     rating: str | None = None,
     is_review: bool = False,
     set_level: int | None = None,
+    force: bool = False,
     graph: SkillGraph | None = None,
     log_event: bool = True,
 ) -> RecordOutcome:
-    """Apply a diagnostic placement or tutoring check using the vault's universal Mastery Contract + scheduler."""
+    """Apply a diagnostic placement, jump, user-declared override, or tutoring check."""
     today = today or dt.date.today()
     checks_needed = max(1, config.checks_to_advance)
     req_unprompted = config.require_unprompted
@@ -291,7 +296,7 @@ def record_attempt(
 
     # Derive Anki-compatible rating if not explicitly supplied
     if set_level is not None:
-        eff_rating = "placed"
+        eff_rating = "declared" if force else "placed"
     elif rating in RATING_TO_GRADE:
         eff_rating = rating
         passed = rating != "again"
@@ -307,16 +312,48 @@ def record_attempt(
 
     note = ""
     implicit_updates: list[dict[str, Any]] = []
+    event_kind = "review" if is_review else "check"
+    result_str = "pass" if passed else "fail"
+    is_declared = False
 
     if set_level is not None:
         clamped = max(0, min(5, int(set_level)))
+        if clamped == 5 and not force:
+            raise ValueError(
+                "Level 5 (teachable / edge-case tested) cannot be skipped to directly. "
+                "Place at 4/5 and pass an unprompted --edge-case check, or pass --force only "
+                "when the user explicitly asks to declare 5/5."
+            )
+        if not unprompted and clamped > 2 and not force:
+            raise ValueError(
+                "Prompted placement (--prompted) caps at 2/5 (gist). "
+                "Levels 3-4 require unprompted evidence, or pass --force only when the user "
+                "explicitly asks to declare this level."
+            )
+
+        if force:
+            event_kind = "user_declared"
+            result_str = "declared"
+            is_declared = True
+            note = f"User-declared at level {clamped}/5 (untested)."
+        elif prev_level > 0 and clamped > prev_level:
+            event_kind = "jump"
+            result_str = "placed"
+            note = f"Holistic jump from {prev_level}/5 to {clamped}/5."
+        else:
+            event_kind = "diagnostic"
+            result_str = "placed"
+            note = f"Placed directly at level {clamped}/5."
+
         if target_sub is not None:
             target_sub.level = clamped
             target_sub.checks = 0
             target_sub.unprompted = False
+            target_sub.declared = is_declared
         else:
             card.mastery = clamped
             card.checks_at_level = 0
+            card.declared = is_declared
         card.last_tested = today
         if clamped > 0 and card.review_interval is None and card.review_policy != "none":
             sched = scheduler.next_schedule(card, config, rating="good", today=today)
@@ -324,7 +361,6 @@ def record_attempt(
             card.next_review = sched.next_review
             card.stability = sched.stability
             card.difficulty = sched.difficulty
-        note = f"Placed directly at level {clamped}/5."
     elif passed:
         card.fail_streak = 0
         card.last_tested = today
@@ -336,43 +372,60 @@ def record_attempt(
             card.difficulty = sched.difficulty
 
         if target_sub is not None:
+            target_sub.declared = False
             target_sub.checks += 1
             if unprompted:
                 target_sub.unprompted = True
-            unprompted_ok = (not req_unprompted) or target_sub.unprompted
-            can_promote = target_sub.level < 5 and target_sub.checks >= checks_needed and unprompted_ok
-            if target_sub.level == 4 and req_edge_l5 and not edge_case:
-                can_promote = False
-                note = (
-                    f"Passed check ({target_sub.checks}/{checks_needed}) at 4/5. "
-                    "Level 5 requires passing an edge-case/adversarial check (--edge-case)."
-                )
-            elif can_promote:
+            if target_sub.level < 2:
+                # Orientation / gist tier (L0->L1->L2): 1 check suffices, prompted allowed
                 target_sub.level += 1
                 target_sub.checks = 0
                 target_sub.unprompted = False
                 note = f"Promoted '{target_sub.name}' to {target_sub.level}/5."
             else:
-                remaining = max(0, checks_needed - target_sub.checks)
-                if remaining > 0:
-                    note = f"Check {target_sub.checks}/{checks_needed} recorded; needs {remaining} more independent check(s) to advance."
-                elif not unprompted_ok:
-                    note = "Checks met, but needs at least 1 unprompted recall check to advance."
+                unprompted_ok = (not req_unprompted) or target_sub.unprompted
+                can_promote = target_sub.level < 5 and target_sub.checks >= checks_needed and unprompted_ok
+                if target_sub.level == 4 and req_edge_l5 and not edge_case:
+                    can_promote = False
+                    note = (
+                        f"Passed check ({target_sub.checks}/{checks_needed}) at 4/5. "
+                        "Level 5 requires passing an edge-case/adversarial check (--edge-case)."
+                    )
+                elif can_promote:
+                    target_sub.level += 1
+                    target_sub.checks = 0
+                    target_sub.unprompted = False
+                    note = f"Promoted '{target_sub.name}' to {target_sub.level}/5."
                 else:
-                    note = f"Maintained mastery at {target_sub.level}/5."
+                    remaining = max(0, checks_needed - target_sub.checks)
+                    if remaining > 0:
+                        note = f"Check {target_sub.checks}/{checks_needed} recorded; needs {remaining} more independent check(s) to advance."
+                    elif not unprompted_ok:
+                        note = "Prompted checks cap at 2/5 (gist) — needs at least 1 unprompted recall check to advance."
+                    else:
+                        note = f"Maintained mastery at {target_sub.level}/5."
         else:
+            card.declared = False
             card.checks_at_level += 1
-            unprompted_ok = (not req_unprompted) or unprompted
-            can_promote = card.mastery < 5 and card.checks_at_level >= checks_needed and unprompted_ok
-            if card.mastery == 4 and req_edge_l5 and not edge_case:
-                can_promote = False
-                note = "Level 5 requires passing an edge-case/adversarial check (--edge-case)."
-            elif can_promote:
+            if card.mastery < 2:
                 card.mastery += 1
                 card.checks_at_level = 0
                 note = f"Promoted '{card.title}' to {card.mastery}/5."
             else:
-                note = f"Check {card.checks_at_level}/{checks_needed} recorded at {card.mastery}/5."
+                unprompted_ok = (not req_unprompted) or unprompted
+                can_promote = card.mastery < 5 and card.checks_at_level >= checks_needed and unprompted_ok
+                if card.mastery == 4 and req_edge_l5 and not edge_case:
+                    can_promote = False
+                    note = "Level 5 requires passing an edge-case/adversarial check (--edge-case)."
+                elif can_promote:
+                    card.mastery += 1
+                    card.checks_at_level = 0
+                    note = f"Promoted '{card.title}' to {card.mastery}/5."
+                else:
+                    if not unprompted_ok and card.checks_at_level >= checks_needed:
+                        note = "Prompted checks cap at 2/5 (gist) — needs at least 1 unprompted recall check to advance."
+                    else:
+                        note = f"Check {card.checks_at_level}/{checks_needed} recorded at {card.mastery}/5."
 
         if graph is not None:
             implicit_updates = _apply_implicit_credit(
@@ -390,6 +443,7 @@ def record_attempt(
 
         demote = is_review or card.fail_streak >= 2
         if target_sub is not None:
+            target_sub.declared = False
             target_sub.checks = 0
             target_sub.unprompted = False
             if demote and target_sub.level > 0:
@@ -399,6 +453,7 @@ def record_attempt(
             else:
                 note = f"Miss recorded on '{target_sub.name}' (fail streak: {card.fail_streak})."
         else:
+            card.declared = False
             card.checks_at_level = 0
             if demote and card.mastery > 0:
                 card.mastery -= 1
@@ -417,8 +472,6 @@ def record_attempt(
     checks = target_sub.checks if target_sub is not None else card.checks_at_level
 
     if log_event:
-        kind = "diagnostic" if set_level is not None else ("review" if is_review else "check")
-        result_str = "placed" if set_level is not None else ("pass" if passed else "fail")
         pol = resolve_policy(config, card)
         append_event(
             config.revlog_path,
@@ -427,7 +480,7 @@ def record_attempt(
                 date=today.isoformat(),
                 skill=card.title,
                 subskill=target_sub.name if target_sub else None,
-                kind=kind,
+                kind=event_kind,
                 result=result_str,
                 rating=eff_rating,
                 unprompted=unprompted,
@@ -450,6 +503,8 @@ def record_attempt(
         new_level=new_level,
         skill_mastery=card.mastery,
         checks=checks,
+        kind=event_kind,
+        declared=is_declared,
         rating=eff_rating,
         scheduler=scheduler.name,
         next_review=card.next_review,

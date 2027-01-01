@@ -10,7 +10,7 @@ from typing import Any
 
 from .dag import SkillGraph
 from .models import extract_wikilink_target
-from .policies import resolve_policy
+from .policies import list_policy_metadata, resolve_policy
 from .revlog import read_events
 from .vault_ops import load_global_config
 
@@ -176,5 +176,14 @@ def build_context(
         packet["pedagogy_instructions"] = policy.pedagogy_body
         packet["note_policy_instructions"] = policy.note_policy_body
         packet["learner_profile"] = profile_text
+        packet["available_policies"] = [
+            {
+                "name": p["name"],
+                "role": p["role"],
+                "best_for_levels": p["best_for_levels"],
+                "description": p["description"],
+            }
+            for p in list_policy_metadata(graph.config, "pedagogy")
+        ]
 
     return packet

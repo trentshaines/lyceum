@@ -15,10 +15,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .frontmatter import split_frontmatter
+from .frontmatter import render_markdown, split_frontmatter
 from .models import SkillCard, VaultConfig
 
 _PARAM_PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}")
+_POLICY_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+VALID_POLICY_ROLES = ("learn", "review", "both")
+VALID_POLICY_KINDS = ("pedagogy", "notes")
 
 
 def render_policy_body(body: str, params: dict[str, Any]) -> str:
@@ -54,6 +57,15 @@ def list_policy_metadata(config: VaultConfig, kind: str = "pedagogy") -> list[di
         name = str(fm.get("name") or path.stem).strip()
         role = str(fm.get("role") or "both").strip().lower()
         desc = str(fm.get("description") or f"Custom policy ({path.name})").strip()
+        raw_levels = fm.get("best_for_levels")
+        if (
+            isinstance(raw_levels, list)
+            and len(raw_levels) == 2
+            and all(isinstance(x, int) for x in raw_levels)
+        ):
+            best_for = raw_levels
+        else:
+            best_for = [0, 5]
         raw_params = fm.get("params")
         params = dict(raw_params) if isinstance(raw_params, dict) else {}
         rendered = render_policy_body(body, params)
@@ -62,12 +74,212 @@ def list_policy_metadata(config: VaultConfig, kind: str = "pedagogy") -> list[di
                 "name": name,
                 "role": role,
                 "description": desc,
+                "best_for_levels": best_for,
                 "params": params,
                 "policy_hash": compute_policy_hash(rendered),
                 "path": str(path),
             }
         )
     return entries
+
+
+def create_policy(
+    config: VaultConfig,
+    name: str,
+    *,
+    kind: str = "pedagogy",
+    role: str | None = None,
+    description: str | None = None,
+    best_for_levels: tuple[int, int] | None = None,
+    from_policy: str | None = None,
+    body: str | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Create a validated pedagogy or note policy Markdown file in Learning/policies/<kind>/."""
+    if kind not in VALID_POLICY_KINDS:
+        raise ValueError(f"Invalid policy kind '{kind}'. Expected one of: {', '.join(VALID_POLICY_KINDS)}")
+
+    slug = name.strip().lower().replace("_", "-").replace(" ", "-")
+    if not _POLICY_SLUG_RE.match(slug):
+        raise ValueError(f"Invalid policy name '{name}'. Use lowercase letters, digits, and hyphens.")
+
+    target_dir = config.policies_path / kind
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / f"{slug}.md"
+    if target_path.exists() and not overwrite:
+        raise FileExistsError(f"Policy already exists: {target_path}")
+
+    base_fm: dict[str, Any] = {}
+    base_body = ""
+    if from_policy:
+        base_path = target_dir / f"{from_policy.strip()}.md"
+        if not base_path.exists():
+            raise FileNotFoundError(f"Base policy not found: {base_path}")
+        base_fm, base_body = split_frontmatter(base_path.read_text(encoding="utf-8"))
+
+    if kind == "pedagogy":
+        eff_role = (role or str(base_fm.get("role") or "learn")).strip().lower()
+        if eff_role not in VALID_POLICY_ROLES:
+            raise ValueError(f"Invalid policy role '{eff_role}'. Expected one of: {', '.join(VALID_POLICY_ROLES)}")
+
+        if best_for_levels is not None:
+            lo, hi = int(best_for_levels[0]), int(best_for_levels[1])
+            if not (0 <= lo <= hi <= 5):
+                raise ValueError(f"Invalid best_for_levels {best_for_levels}; expected 0 <= lo <= hi <= 5.")
+            eff_levels = [lo, hi]
+        elif (
+            isinstance(base_fm.get("best_for_levels"), list)
+            and len(base_fm["best_for_levels"]) == 2
+            and all(isinstance(x, int) for x in base_fm["best_for_levels"])
+        ):
+            eff_levels = list(base_fm["best_for_levels"])
+        else:
+            eff_levels = [0, 5]
+
+        eff_desc = (description or str(base_fm.get("description") or f"Custom {eff_role} policy ({slug})")).strip()
+        default_kind = "review" if eff_role == "review" else str(base_fm.get("default_record_kind") or "check")
+
+        fm: dict[str, Any] = {
+            "policy_type": "pedagogy",
+            "name": slug,
+            "role": eff_role,
+            "description": eff_desc,
+            "best_for_levels": eff_levels,
+            "default_record_kind": default_kind,
+        }
+        if from_policy:
+            fm["forked_from"] = from_policy.strip()
+        if isinstance(base_fm.get("params"), dict) and base_fm["params"]:
+            fm["params"] = dict(base_fm["params"])
+
+        title = slug.replace("-", " ").title()
+        eff_body = (
+            body.strip()
+            if body is not None and body.strip()
+            else (
+                base_body.strip()
+                if base_body.strip()
+                else (
+                    f"# Learning Policy: {title}\n\n"
+                    f"1. Describe how the tutor should introduce concepts, probe understanding, and handle mistakes.\n"
+                    f"2. Keep each turn concise (one focused question at a time) and adapt to `Learner Profile.md`.\n"
+                    f"3. Record checks atomically with `lyceum record \"<Skill>\" --subskill \"<Sub>\" --result pass|fail [--prompted] [--edge-case]`.\n"
+                )
+            )
+        )
+    else:
+        eff_role = "notes"
+        eff_levels = [0, 5]
+        eff_desc = (description or str(base_fm.get("description") or f"Custom note policy ({slug})")).strip()
+        fm = {
+            "policy_type": "notes",
+            "name": slug,
+            "description": eff_desc,
+        }
+        if from_policy:
+            fm["forked_from"] = from_policy.strip()
+        title = slug.replace("-", " ").title()
+        eff_body = (
+            body.strip()
+            if body is not None and body.strip()
+            else (
+                base_body.strip()
+                if base_body.strip()
+                else f"# Note Policy: {title}\n\nDescribe when and how linked evergreen notes should be updated.\n"
+            )
+        )
+
+    target_path.write_text(render_markdown(fm, eff_body + "\n"), encoding="utf-8")
+    rendered = render_policy_body(eff_body, fm.get("params", {}) if isinstance(fm.get("params"), dict) else {})
+    return {
+        "name": slug,
+        "kind": kind,
+        "role": eff_role,
+        "description": eff_desc,
+        "best_for_levels": eff_levels,
+        "policy_hash": compute_policy_hash(rendered),
+        "path": str(target_path),
+    }
+
+
+def lint_policies(config: VaultConfig) -> list[dict[str, str]]:
+    """Validate installed pedagogy and note policy files for frontmatter and {{param}} hygiene."""
+    issues: list[dict[str, str]] = []
+    for kind in VALID_POLICY_KINDS:
+        pol_dir = config.policies_path / kind
+        if not pol_dir.is_dir():
+            continue
+        for path in sorted(pol_dir.glob("*.md")):
+            label = f"policy:{kind}/{path.stem}"
+            try:
+                fm, body = split_frontmatter(path.read_text(encoding="utf-8"))
+            except OSError as exc:
+                issues.append({"severity": "error", "skill": label, "message": f"Cannot read policy file: {exc}"})
+                continue
+
+            if not fm:
+                issues.append({"severity": "warning", "skill": label, "message": "Missing YAML frontmatter."})
+                continue
+
+            ptype = str(fm.get("policy_type") or "").strip().lower()
+            if ptype and ptype != kind:
+                issues.append(
+                    {
+                        "severity": "warning",
+                        "skill": label,
+                        "message": f"policy_type '{ptype}' does not match folder '{kind}'.",
+                    }
+                )
+
+            if not str(fm.get("description") or "").strip():
+                issues.append(
+                    {
+                        "severity": "warning",
+                        "skill": label,
+                        "message": "Missing 'description' in frontmatter (used by `lyceum prefs` and `lyceum policies`).",
+                    }
+                )
+
+            if kind == "pedagogy":
+                role = str(fm.get("role") or "both").strip().lower()
+                if role not in VALID_POLICY_ROLES:
+                    issues.append(
+                        {
+                            "severity": "error",
+                            "skill": label,
+                            "message": f"Invalid role '{role}' (expected one of: {', '.join(VALID_POLICY_ROLES)}).",
+                        }
+                    )
+                raw_levels = fm.get("best_for_levels")
+                if raw_levels is not None:
+                    valid_levels = (
+                        isinstance(raw_levels, list)
+                        and len(raw_levels) == 2
+                        and all(isinstance(x, int) for x in raw_levels)
+                        and 0 <= raw_levels[0] <= raw_levels[1] <= 5
+                    )
+                    if not valid_levels:
+                        issues.append(
+                            {
+                                "severity": "error",
+                                "skill": label,
+                                "message": f"Invalid best_for_levels '{raw_levels}' (expected [lo, hi] within 0..5).",
+                            }
+                        )
+
+            raw_params = fm.get("params")
+            params = dict(raw_params) if isinstance(raw_params, dict) else {}
+            rendered = render_policy_body(body, params)
+            unresolved = sorted(set(_PARAM_PLACEHOLDER_RE.findall(rendered)))
+            if unresolved:
+                issues.append(
+                    {
+                        "severity": "warning",
+                        "skill": label,
+                        "message": f"Unresolved template placeholder(s) not defined in params: {', '.join(unresolved)}.",
+                    }
+                )
+    return issues
 
 
 @dataclass

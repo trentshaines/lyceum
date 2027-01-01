@@ -8,7 +8,13 @@ You don't need to fork Lyceum to experiment with new teaching methods or share c
 
 Every skill uses a plain Markdown policy file in `Learning/policies/pedagogy/`. The mastery contract (`0–5` rubric, unprompted recall, `--edge-case` for L5, spaced review scheduling) lives in `Learning/Config.md` and `lyceum record`, so your policy only needs to describe **how the tutor should teach and probe**.
 
-Drop a file like `Learning/policies/pedagogy/feynman-drill.md`:
+Create one in one command (or fork an existing policy) — or drop a `.md` file straight into `Learning/policies/pedagogy/`:
+
+```bash
+lyceum policy new feynman-drill --from lyceum-default --description "Explain simply as if teaching a sharp peer, then probe gaps"
+```
+
+Or drop `Learning/policies/pedagogy/feynman-drill.md` directly:
 
 ```markdown
 ---
