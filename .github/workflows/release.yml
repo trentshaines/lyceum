@@ -1,0 +1,117 @@
+name: Release (PyPI & Homebrew Tap)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  verify-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Python unit tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+      - name: Run Obsidian plugin tests
+        working-directory: obsidian-plugin
+        run: |
+          npm ci
+          npm test
+
+      - name: Build sdist & wheel
+        run: |
+          python3 -m pip install --upgrade build
+          python3 -m build
+
+      - name: Smoke test built wheel
+        run: |
+          python3 -m venv /tmp/lyceum-smoke
+          /tmp/lyceum-smoke/bin/pip install dist/*.whl
+          /tmp/lyceum-smoke/bin/lyceum --version
+          /tmp/lyceum-smoke/bin/lyceum init --new /tmp/smoke-vault --with-example --install-skill all --json > /dev/null
+          /tmp/lyceum-smoke/bin/lyceum lint --vault /tmp/smoke-vault
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-pypi:
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: pypi
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
+
+  update-homebrew:
+    needs: [publish-pypi, github-release]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') && secrets.HOMEBREW_TAP_TOKEN != ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Update Formula/lyceum.rb in trentshaines/homebrew-tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          SDIST=$(ls dist/lyceum-*.tar.gz)
+          SHA=$(sha256sum "$SDIST" | awk '{print $1}')
+          VERSION="${TAG#v}"
+          URL="https://github.com/trentshaines/lyceum/releases/download/${TAG}/$(basename "$SDIST")"
+
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/trentshaines/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          sed \
+            -e "s|__URL__|${URL}|g" \
+            -e "s|__SHA256__|${SHA}|g" \
+            packaging/homebrew/lyceum.rb > tap/Formula/lyceum.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/lyceum.rb
+          git commit -m "lyceum ${VERSION}" || true
+          git push

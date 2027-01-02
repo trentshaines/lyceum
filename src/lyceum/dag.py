@@ -12,7 +12,7 @@ from .models import (
     VaultConfig,
     extract_wikilink_target,
 )
-from .policies import lint_policies
+from .policies import find_policy_path, lint_policies
 
 
 IGNORED_DIRS = {".git", ".obsidian", ".claude", ".agent", ".trash", "node_modules", "__pycache__"}
@@ -272,8 +272,6 @@ class SkillGraph:
                 issues.append(LintIssue("warning", title, f"Unresolved related skill: [[{rel}]]"))
 
         note_index = self._index_vault_notes()
-        pedagogy_dir = self.config.policies_path / "pedagogy"
-        notes_policy_dir = self.config.policies_path / "notes"
 
         for title, card in sorted(self.skills.items()):
             if card.priority not in VALID_PRIORITIES:
@@ -285,21 +283,20 @@ class SkillGraph:
                 stem = Path(target).stem if "/" in target else target
                 if stem.lower() not in note_index:
                     issues.append(LintIssue("warning", title, f"Linked note not found in vault: [[{target}]]"))
-            if pedagogy_dir.exists() and not (pedagogy_dir / f"{card.learn_policy}.md").exists():
+            if find_policy_path(self.config, "pedagogy", card.learn_policy)[0] is None:
                 issues.append(
-                    LintIssue("warning", title, f"Learn policy file not found: {card.learn_policy}.md")
+                    LintIssue("warning", title, f"Learn policy not found: {card.learn_policy}")
                 )
             if (
-                pedagogy_dir.exists()
-                and card.review_policy != "none"
-                and not (pedagogy_dir / f"{card.review_policy}.md").exists()
+                card.review_policy != "none"
+                and find_policy_path(self.config, "pedagogy", card.review_policy)[0] is None
             ):
                 issues.append(
-                    LintIssue("warning", title, f"Review policy file not found: {card.review_policy}.md")
+                    LintIssue("warning", title, f"Review policy not found: {card.review_policy}")
                 )
-            if notes_policy_dir.exists() and not (notes_policy_dir / f"{card.note_policy}.md").exists():
+            if find_policy_path(self.config, "notes", card.note_policy)[0] is None:
                 issues.append(
-                    LintIssue("warning", title, f"Note policy file not found: {card.note_policy}.md")
+                    LintIssue("warning", title, f"Note policy not found: {card.note_policy}")
                 )
             if len(card.subskills) > 7:
                 issues.append(

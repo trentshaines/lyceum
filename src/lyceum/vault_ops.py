@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import datetime as dt
 import difflib
+import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .assets import asset_dir
 from .dag import SkillGraph
 from .frontmatter import dump_yaml_mapping, parse_yaml_mapping
@@ -22,6 +26,7 @@ from .models import (
     to_wikilink,
 )
 from .packs import export_pack, import_pack, share_pack, sync_packs  # noqa: F401
+from .policies import builtin_policy_names
 from .prefs import read_preferences
 from .render import update_study_map_and_roadmaps
 
@@ -388,10 +393,9 @@ def init_vault(
 
     config.skills_path.mkdir(parents=True, exist_ok=True)
     config.roadmaps_path.mkdir(parents=True, exist_ok=True)
-    config.policies_path.mkdir(parents=True, exist_ok=True)
-
-    # Copy any missing default policies (never clobber user edits)
-    created.extend(_copy_tree_no_overwrite(asset_dir("policies"), config.policies_path))
+    # Vault policies/ holds custom policies & explicit overrides; built-in policies resolve live from the package.
+    (config.policies_path / "pedagogy").mkdir(parents=True, exist_ok=True)
+    (config.policies_path / "notes").mkdir(parents=True, exist_ok=True)
 
     # Write Learning/Config.md if neither Config.md nor legacy config.yaml exists
     if not (vault_root / learning_dir / "Config.md").exists() and not (vault_root / learning_dir / "config.yaml").exists():
@@ -1059,4 +1063,255 @@ def merge_skills(
         "into_target": dst.title,
         "rewired_skills": rewired,
         "target_path": str(dst.path),
+    }
+
+
+def compute_bundled_assets_hash() -> str:
+    """Fast deterministic fingerprint of CLI version + bundled skills + Obsidian plugin assets."""
+    h = hashlib.sha256()
+    h.update(__version__.encode("utf-8"))
+    skills_root = asset_dir("skills")
+    if skills_root.is_dir():
+        for p in sorted(skills_root.rglob("SKILL.md")):
+            h.update(str(p.relative_to(skills_root)).encode("utf-8"))
+            h.update(p.read_bytes())
+    plugin_root = asset_dir("templates") / "obsidian-plugin"
+    if plugin_root.is_dir():
+        for fname in ("main.js", "manifest.json", "styles.css"):
+            p = plugin_root / fname
+            if p.exists():
+                h.update(fname.encode("utf-8"))
+                h.update(p.read_bytes())
+    return h.hexdigest()[:12]
+
+
+def detect_install_method() -> dict[str, Any]:
+    """Detect how `lyceum` was installed so `lyceum upgrade` can pick the right updater."""
+    exe = str(Path(sys.executable).resolve())
+    pkg_dir = Path(__file__).resolve()
+    repo_root = pkg_dir.parents[2] if len(pkg_dir.parents) >= 3 else None
+
+    if repo_root is not None and (repo_root / ".git").exists() and (repo_root / "pyproject.toml").exists():
+        return {
+            "method": "editable",
+            "command": ["git", "-C", str(repo_root), "pull", "--ff-only"],
+            "hint": f"git -C {repo_root} pull --ff-only",
+        }
+    if any(marker in exe for marker in ("/opt/homebrew/", "/usr/local/Cellar/", "/home/linuxbrew/")):
+        return {
+            "method": "homebrew",
+            "command": ["brew", "upgrade", "lyceum"],
+            "hint": "brew upgrade lyceum",
+        }
+    if "/uv/tools/" in exe or "\\uv\\tools\\" in exe:
+        return {
+            "method": "uv",
+            "command": ["uv", "tool", "upgrade", "lyceum"],
+            "fallback_command": ["uv", "tool", "install", "--reinstall", "git+https://github.com/trentshaines/lyceum.git"],
+            "hint": "uv tool upgrade lyceum",
+        }
+    return {
+        "method": "pip",
+        "command": [sys.executable, "-m", "pip", "install", "--upgrade", "lyceum"],
+        "fallback_command": [sys.executable, "-m", "pip", "install", "--upgrade", "git+https://github.com/trentshaines/lyceum.git"],
+        "hint": "pip install --upgrade lyceum",
+    }
+
+
+def _copy_if_changed(src: Path, dst: Path, *, dry_run: bool = False) -> bool:
+    src_bytes = src.read_bytes()
+    if dst.exists():
+        try:
+            if dst.read_bytes() == src_bytes:
+                return False
+        except OSError:
+            pass
+    if not dry_run:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    return True
+
+
+def sync_installed_assets(
+    vault_root: Path | None = None,
+    *,
+    home_dir: Path | None = None,
+    include_global: bool = True,
+    prune_stale_builtins: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Refresh already-installed agent skills and Obsidian plugin without touching user content."""
+    skills_root = asset_dir("skills")
+    skill_dirs = sorted(p for p in skills_root.iterdir() if p.is_dir() and (p / "SKILL.md").exists())
+    skill_names = {p.name for p in skill_dirs}
+
+    candidate_skill_bases: list[Path] = []
+    if vault_root is not None:
+        vroot = vault_root.expanduser().resolve()
+        candidate_skill_bases.extend([vroot / ".claude" / "skills", vroot / ".agent" / "skills"])
+    if include_global:
+        home = (home_dir or Path.home()).expanduser().resolve()
+        candidate_skill_bases.extend([home / ".claude" / "skills", home / ".gemini" / "config" / "skills"])
+
+    updated_skills: list[str] = []
+    for base in candidate_skill_bases:
+        # Only refresh directories where Lyceum skills are already installed
+        if not any((base / name / "SKILL.md").exists() for name in skill_names):
+            continue
+        for sdir in skill_dirs:
+            dst = base / sdir.name / "SKILL.md"
+            if _copy_if_changed(sdir / "SKILL.md", dst, dry_run=dry_run):
+                updated_skills.append(str(dst))
+
+    updated_plugin: list[str] = []
+    shadowed_builtins: list[str] = []
+    pruned_builtins: list[str] = []
+
+    if vault_root is not None:
+        vroot = vault_root.expanduser().resolve()
+        plugin_dst = vroot / ".obsidian" / "plugins" / "lyceum"
+        plugin_src = asset_dir("templates") / "obsidian-plugin"
+        if (plugin_dst / "main.js").exists() and plugin_src.is_dir():
+            for fname in ("main.js", "manifest.json", "styles.css"):
+                sfile = plugin_src / fname
+                if sfile.exists() and _copy_if_changed(sfile, plugin_dst / fname, dry_run=dry_run):
+                    updated_plugin.append(str(plugin_dst / fname))
+
+        cfg = VaultConfig.load(vroot)
+        for kind in ("pedagogy", "notes"):
+            builtins = builtin_policy_names(kind)
+            pol_dir = cfg.policies_path / kind
+            if not pol_dir.is_dir():
+                continue
+            for p in sorted(pol_dir.glob("*.md")):
+                if p.stem in builtins:
+                    shadowed_builtins.append(str(p))
+                    if prune_stale_builtins:
+                        if not dry_run:
+                            p.unlink()
+                        pruned_builtins.append(str(p))
+
+    assets_hash = compute_bundled_assets_hash()
+    return {
+        "version": __version__,
+        "assets_hash": assets_hash,
+        "updated_skills": updated_skills,
+        "updated_plugin": updated_plugin,
+        "shadowed_builtins": shadowed_builtins,
+        "pruned_builtins": pruned_builtins,
+        "up_to_date": not (updated_skills or updated_plugin or pruned_builtins),
+    }
+
+
+def auto_sync_if_needed(
+    vault_root: Path | None = None,
+    *,
+    explicit_vault: bool = False,
+    home_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Silently sync already-installed skills & Obsidian plugin on the first CLI run after an upgrade."""
+    if os.environ.get("LYCEUM_NO_AUTO_SYNC") == "1":
+        return None
+    current_hash = compute_bundled_assets_hash()
+    gcfg = load_global_config()
+    default_vault_str = gcfg.get("default_vault")
+    default_vault = Path(str(default_vault_str)).expanduser().resolve() if default_vault_str else None
+    resolved_vault = vault_root.expanduser().resolve() if vault_root is not None else default_vault
+
+    # Never touch global ~/.claude or ~/.gemini when running against a different explicit --vault (e.g. tests)
+    touches_global = (not explicit_vault) or (default_vault is not None and resolved_vault == default_vault)
+
+    if touches_global and gcfg.get("synced_assets_hash") == current_hash:
+        return None
+
+    res = sync_installed_assets(
+        resolved_vault,
+        home_dir=home_dir,
+        include_global=touches_global,
+        prune_stale_builtins=False,
+        dry_run=False,
+    )
+    if touches_global:
+        save_global_config({"synced_assets_hash": current_hash, "synced_version": __version__})
+    return res
+
+
+def upgrade_lyceum(
+    vault_root: Path | None = None,
+    *,
+    sync_only: bool = False,
+    check_only: bool = False,
+    refresh_policies: bool = False,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Upgrade the Lyceum binary (unless --sync-only/--check) and refresh installed vault/global assets."""
+    install_info = detect_install_method()
+    gcfg = load_global_config()
+    resolved_vault = vault_root.expanduser().resolve() if vault_root is not None else (
+        Path(str(gcfg["default_vault"])).expanduser().resolve() if gcfg.get("default_vault") else None
+    )
+
+    if check_only:
+        sync_res = sync_installed_assets(
+            resolved_vault,
+            home_dir=home_dir,
+            include_global=True,
+            prune_stale_builtins=refresh_policies,
+            dry_run=True,
+        )
+        return {
+            "mode": "check",
+            "install": install_info,
+            "sync": sync_res,
+        }
+
+    pkg_upgrade: dict[str, Any] = {"skipped": True}
+    if not sync_only:
+        cmd = list(install_info["command"])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 and install_info.get("fallback_command"):
+            cmd = list(install_info["fallback_command"])
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+        pkg_upgrade = {
+            "skipped": False,
+            "method": install_info["method"],
+            "command": " ".join(cmd),
+            "returncode": proc.returncode,
+            "output": (proc.stdout or proc.stderr or "").strip(),
+        }
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Package upgrade failed (`{' '.join(cmd)}`): {(proc.stderr or proc.stdout).strip()}"
+            )
+
+        # Re-run `--sync-only` using the newly upgraded binary on PATH so new bundled assets get copied
+        lyceum_bin = shutil.which("lyceum")
+        if lyceum_bin:
+            sub_cmd = [lyceum_bin, "upgrade", "--sync-only", "--json"]
+            if resolved_vault is not None:
+                sub_cmd.extend(["--vault", str(resolved_vault)])
+            if refresh_policies:
+                sub_cmd.append("--refresh-policies")
+            sub_proc = subprocess.run(sub_cmd, capture_output=True, text=True)
+            if sub_proc.returncode == 0:
+                try:
+                    sub_data = json.loads(sub_proc.stdout)
+                    sub_data["package_upgrade"] = pkg_upgrade
+                    return sub_data
+                except json.JSONDecodeError:
+                    pass
+
+    sync_res = sync_installed_assets(
+        resolved_vault,
+        home_dir=home_dir,
+        include_global=True,
+        prune_stale_builtins=refresh_policies,
+        dry_run=False,
+    )
+    save_global_config({"synced_assets_hash": sync_res["assets_hash"], "synced_version": __version__})
+    return {
+        "mode": "sync_only" if sync_only else "upgrade",
+        "install": install_info,
+        "package_upgrade": pkg_upgrade,
+        "sync": sync_res,
     }

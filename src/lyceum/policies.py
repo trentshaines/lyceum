@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .assets import asset_dir
 from .frontmatter import render_markdown, split_frontmatter
 from .models import SkillCard, VaultConfig
 
@@ -43,13 +44,43 @@ def compute_policy_hash(rendered_body: str) -> str:
     return hashlib.sha256(rendered_body.encode("utf-8")).hexdigest()[:8]
 
 
+def find_policy_path(config: VaultConfig, kind: str, name: str) -> tuple[Path | None, str]:
+    """Resolve a policy path with layered lookup: vault override first, then bundled built-in."""
+    clean = name.removesuffix(".md").strip()
+    if not clean:
+        return None, "missing"
+    vault_path = config.policies_path / kind / f"{clean}.md"
+    if vault_path.exists():
+        return vault_path, "vault"
+    builtin_path = asset_dir("policies") / kind / f"{clean}.md"
+    if builtin_path.exists():
+        return builtin_path, "builtin"
+    return None, "missing"
+
+
+def builtin_policy_names(kind: str = "pedagogy") -> set[str]:
+    """Return the set of bundled built-in policy stems for a given kind."""
+    bdir = asset_dir("policies") / kind
+    if not bdir.is_dir():
+        return set()
+    return {p.stem for p in bdir.glob("*.md")}
+
+
 def list_policy_metadata(config: VaultConfig, kind: str = "pedagogy") -> list[dict[str, Any]]:
-    """Dynamically inspect all installed policy Markdown files in Learning/policies/<kind>/."""
-    pol_dir = config.policies_path / kind
-    if not pol_dir.is_dir():
-        return []
+    """Inspect bundled built-in policies overlaid with custom/override files in Learning/policies/<kind>/."""
+    discovered: dict[str, tuple[Path, str]] = {}
+    builtin_dir = asset_dir("policies") / kind
+    if builtin_dir.is_dir():
+        for path in sorted(builtin_dir.glob("*.md")):
+            discovered[path.stem] = (path, "builtin")
+    vault_dir = config.policies_path / kind
+    if vault_dir.is_dir():
+        for path in sorted(vault_dir.glob("*.md")):
+            discovered[path.stem] = (path, "vault")
+
     entries: list[dict[str, Any]] = []
-    for path in sorted(pol_dir.glob("*.md")):
+    for stem in sorted(discovered):
+        path, source = discovered[stem]
         try:
             fm, body = split_frontmatter(path.read_text(encoding="utf-8"))
         except OSError:
@@ -77,10 +108,44 @@ def list_policy_metadata(config: VaultConfig, kind: str = "pedagogy") -> list[di
                 "best_for_levels": best_for,
                 "params": params,
                 "policy_hash": compute_policy_hash(rendered),
+                "source": source,
                 "path": str(path),
             }
         )
     return entries
+
+
+def read_policy(config: VaultConfig, name: str, *, kind: str = "pedagogy") -> dict[str, Any]:
+    """Read a built-in or vault policy with metadata and rendered body (for `lyceum policy show`)."""
+    if kind not in VALID_POLICY_KINDS:
+        raise ValueError(f"Invalid policy kind '{kind}'. Expected one of: {', '.join(VALID_POLICY_KINDS)}")
+    path, source = find_policy_path(config, kind, name)
+    if path is None:
+        raise FileNotFoundError(f"Policy not found ({kind}): {name}")
+    raw_text = path.read_text(encoding="utf-8")
+    fm, body = split_frontmatter(raw_text)
+    raw_params = fm.get("params")
+    params = dict(raw_params) if isinstance(raw_params, dict) else {}
+    rendered = render_policy_body(body, params)
+    raw_levels = fm.get("best_for_levels")
+    best_for = (
+        raw_levels
+        if isinstance(raw_levels, list) and len(raw_levels) == 2 and all(isinstance(x, int) for x in raw_levels)
+        else [0, 5]
+    )
+    return {
+        "name": str(fm.get("name") or path.stem).strip(),
+        "kind": kind,
+        "source": source,
+        "role": str(fm.get("role") or ("notes" if kind == "notes" else "both")).strip().lower(),
+        "description": str(fm.get("description") or "").strip(),
+        "best_for_levels": best_for,
+        "params": params,
+        "policy_hash": compute_policy_hash(rendered),
+        "path": str(path),
+        "rendered_body": rendered,
+        "raw_text": raw_text,
+    }
 
 
 def create_policy(
@@ -112,9 +177,9 @@ def create_policy(
     base_fm: dict[str, Any] = {}
     base_body = ""
     if from_policy:
-        base_path = target_dir / f"{from_policy.strip()}.md"
-        if not base_path.exists():
-            raise FileNotFoundError(f"Base policy not found: {base_path}")
+        base_path, _ = find_policy_path(config, kind, from_policy)
+        if base_path is None:
+            raise FileNotFoundError(f"Base policy not found ({kind}): {from_policy}")
         base_fm, base_body = split_frontmatter(base_path.read_text(encoding="utf-8"))
 
     if kind == "pedagogy":
@@ -289,6 +354,7 @@ class ResolvedPolicy:
     best_for_levels: list[int] = field(default_factory=lambda: [0, 5])
     params: dict[str, Any] = field(default_factory=dict)
     policy_hash: str | None = None
+    source: str = "builtin"
     pedagogy_path: Path | None = None
     note_policy_path: Path | None = None
     pedagogy_body: str = ""
@@ -303,6 +369,7 @@ class ResolvedPolicy:
             "best_for_levels": self.best_for_levels,
             "params": self.params,
             "policy_hash": self.policy_hash,
+            "source": self.source,
             "pedagogy_path": str(self.pedagogy_path) if self.pedagogy_path else None,
             "note_policy_path": str(self.note_policy_path) if self.note_policy_path else None,
         }
@@ -314,7 +381,7 @@ def resolve_policy(
     *,
     override: str | None = None,
 ) -> ResolvedPolicy:
-    """Load and render the active pedagogy policy (learn_policy during acquisition, review_policy during maintenance)."""
+    """Load and render the active pedagogy policy (vault override first, then bundled built-in)."""
     if override:
         lp_name = override
     elif card is not None:
@@ -323,21 +390,17 @@ def resolve_policy(
         lp_name = config.default_learn_policy
     np_name = card.note_policy if card else config.default_note_policy
 
-    ped_path = config.policies_path / "pedagogy" / f"{lp_name}.md"
-    note_path = config.policies_path / "notes" / f"{np_name}.md"
+    ped_path, ped_source = find_policy_path(config, "pedagogy", lp_name)
+    note_path, _ = find_policy_path(config, "notes", np_name)
 
     ped_fm: dict[str, Any] = {}
     ped_raw_body = ""
-    if ped_path.exists():
+    if ped_path is not None:
         ped_fm, ped_raw_body = split_frontmatter(ped_path.read_text(encoding="utf-8"))
-    else:
-        ped_path = None
 
     note_body = ""
-    if note_path.exists():
+    if note_path is not None:
         _, note_body = split_frontmatter(note_path.read_text(encoding="utf-8"))
-    else:
-        note_path = None
 
     raw_levels = ped_fm.get("best_for_levels")
     if isinstance(raw_levels, list) and len(raw_levels) == 2 and all(isinstance(x, int) for x in raw_levels):
@@ -358,6 +421,7 @@ def resolve_policy(
         best_for_levels=best_for,
         params=params,
         policy_hash=pol_hash,
+        source=ped_source,
         pedagogy_path=ped_path,
         note_policy_path=note_path,
         pedagogy_body=rendered_ped,

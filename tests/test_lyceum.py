@@ -29,6 +29,7 @@ from lyceum.revlog import compute_stats, read_events, snapshot_at
 from lyceum.scan import scan_vault_notes
 from lyceum.schedule import build_due_queue, record_attempt
 from lyceum.vault_ops import (
+    auto_sync_if_needed,
     create_skill,
     export_pack,
     import_pack,
@@ -36,6 +37,7 @@ from lyceum.vault_ops import (
     log_entry,
     merge_skills,
     promote_subskill,
+    sync_installed_assets,
     update_skill,
 )
 
@@ -85,9 +87,10 @@ class TestVaultLifecycle(unittest.TestCase):
             self.assertTrue((root / "Learning" / "Study Map.md").exists())
             self.assertTrue((root / "Learning" / "Study Map.canvas").exists())
             self.assertTrue((root / "Learning" / "Learner Profile.md").exists())
-            self.assertTrue((root / "Learning" / "policies" / "pedagogy" / "lyceum-default.md").exists())
-            self.assertTrue((root / "Learning" / "policies" / "pedagogy" / "jane-street-socratic.md").exists())
-            self.assertTrue((root / "Learning" / "policies" / "pedagogy" / "anki-recall.md").exists())
+            # Built-in policies resolve live from the package without copying stale copies into the vault
+            self.assertTrue((root / "Learning" / "policies" / "pedagogy").is_dir())
+            self.assertFalse((root / "Learning" / "policies" / "pedagogy" / "lyceum-default.md").exists())
+            self.assertEqual(resolve_policy(VaultConfig.load(root)).source, "builtin")
             self.assertTrue((root / "Learning" / "scripts" / "lyceum_cli.py").exists())
             for skill_name in ("lyceum-shape", "lyceum-learn", "lyceum-review"):
                 self.assertTrue((root / ".claude" / "skills" / skill_name / "SKILL.md").exists())
@@ -1121,8 +1124,8 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
             cfg = VaultConfig.load(root)
             today = dt.date(2026, 12, 31)
 
-            # 1. Built-in fast-gist policy installed, rendered, and surfaced in context & policies
-            self.assertTrue((root / "Learning" / "policies" / "pedagogy" / "fast-gist.md").exists())
+            # 1. Built-in fast-gist policy resolves live from package, renders, and surfaces in context & policies
+            self.assertFalse((root / "Learning" / "policies" / "pedagogy" / "fast-gist.md").exists())
             card = create_skill(
                 cfg,
                 "Storage Engines",
@@ -1294,6 +1297,93 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
             self.assertTrue(any("Invalid role" in m for m in lint_msgs))
             self.assertTrue(any("Invalid best_for_levels" in m for m in lint_msgs))
             self.assertTrue(any("missing_knob" in m for m in lint_msgs))
+
+    def test_layered_policies_policy_show_upgrade_and_auto_sync(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_tmp = Path(tmp).resolve()
+            root = base_tmp / "Vault"
+            fake_home = base_tmp / "Home"
+            fake_cfg = base_tmp / "global_config.json"
+            init_vault(root, mode="new", install_skills=["claude"], install_plugin=True)
+            cfg = VaultConfig.load(root)
+
+            # 1. `lyceum policy show` reads built-in policy cleanly; vault file overrides it
+            buf_show = io.StringIO()
+            with redirect_stdout(buf_show):
+                rc_show = cli_main(["policy", "show", "fast-gist", "--vault", str(root), "--json"])
+            self.assertEqual(rc_show, 0)
+            show_data = json.loads(buf_show.getvalue())
+            self.assertEqual(show_data["source"], "builtin")
+            self.assertIn("~15 minutes per skill card", show_data["rendered_body"])
+
+            # Vault override shadows built-in cleanly; custom policy stays untouched
+            override_path = cfg.policies_path / "pedagogy" / "fast-gist.md"
+            override_path.write_text(
+                "---\npolicy_type: pedagogy\nname: fast-gist\nrole: learn\ndescription: Custom override\nbest_for_levels: [0, 2]\n---\n# Custom Fast Gist\n",
+                encoding="utf-8",
+            )
+            custom_path = cfg.policies_path / "pedagogy" / "my-custom.md"
+            custom_path.write_text(
+                "---\npolicy_type: pedagogy\nname: my-custom\nrole: learn\ndescription: Keep me\nbest_for_levels: [0, 5]\n---\n# Keep\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(resolve_policy(cfg, override="fast-gist").source, "vault")
+
+            # 2. Simulate outdated installed skill (vault + global) and outdated Obsidian plugin
+            vault_skill = root / ".claude" / "skills" / "lyceum-learn" / "SKILL.md"
+            vault_skill.write_text("OLD VAULT SKILL", encoding="utf-8")
+            global_skill = fake_home / ".claude" / "skills" / "lyceum-learn" / "SKILL.md"
+            global_skill.parent.mkdir(parents=True, exist_ok=True)
+            global_skill.write_text("OLD GLOBAL SKILL", encoding="utf-8")
+            plugin_js = root / ".obsidian" / "plugins" / "lyceum" / "main.js"
+            plugin_js.write_text("OLD PLUGIN", encoding="utf-8")
+
+            # Dry-run check detects outdated skills, plugin, and shadowed built-in
+            chk = sync_installed_assets(root, home_dir=fake_home, include_global=True, dry_run=True)
+            self.assertFalse(chk["up_to_date"])
+            self.assertIn(str(vault_skill), chk["updated_skills"])
+            self.assertIn(str(global_skill), chk["updated_skills"])
+            self.assertIn(str(plugin_js), chk["updated_plugin"])
+            self.assertIn(str(override_path), chk["shadowed_builtins"])
+            self.assertNotIn(str(custom_path), chk["shadowed_builtins"])
+            # Uninstalled target (.agent/) must NOT be created
+            self.assertFalse((root / ".agent" / "skills" / "lyceum-learn" / "SKILL.md").exists())
+
+            # 3. Auto-sync silently heals skills & plugin once when synced_assets_hash is stale
+            prev_env = os.environ.get("LYCEUM_CONFIG")
+            try:
+                os.environ["LYCEUM_CONFIG"] = str(fake_cfg)
+                fake_cfg.write_text(
+                    json.dumps({"default_vault": str(root), "synced_assets_hash": "oldhash"}),
+                    encoding="utf-8",
+                )
+                synced = auto_sync_if_needed(root, explicit_vault=False, home_dir=fake_home)
+                self.assertIsNotNone(synced)
+                self.assertNotEqual(vault_skill.read_text(encoding="utf-8"), "OLD VAULT SKILL")
+                self.assertNotEqual(global_skill.read_text(encoding="utf-8"), "OLD GLOBAL SKILL")
+                self.assertNotEqual(plugin_js.read_text(encoding="utf-8"), "OLD PLUGIN")
+                self.assertFalse((root / ".agent" / "skills" / "lyceum-learn" / "SKILL.md").exists())
+
+                # Second run is a fast no-op
+                self.assertIsNone(auto_sync_if_needed(root, explicit_vault=False, home_dir=fake_home))
+
+                # 4. `lyceum upgrade --sync-only --refresh-policies` prunes shadowed built-in but preserves custom policy
+                buf_upg = io.StringIO()
+                with redirect_stdout(buf_upg):
+                    rc_u = cli_main(["upgrade", "--vault", str(root), "--sync-only", "--refresh-policies", "--json"])
+                self.assertEqual(rc_u, 0)
+                upg_data = json.loads(buf_upg.getvalue())
+                self.assertIn(str(override_path), upg_data["sync"]["pruned_builtins"])
+                self.assertFalse(override_path.exists())
+                self.assertTrue(custom_path.exists())
+                self.assertEqual(resolve_policy(cfg, override="fast-gist").source, "builtin")
+            finally:
+                if prev_env is None:
+                    os.environ.pop("LYCEUM_CONFIG", None)
+                else:
+                    os.environ["LYCEUM_CONFIG"] = prev_env
 
 
 if __name__ == "__main__":

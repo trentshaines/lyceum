@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .assets import asset_dir
 from .dag import SkillGraph
 from .frontmatter import dump_yaml_mapping, parse_yaml_mapping, render_markdown, split_frontmatter
 from .models import (
@@ -34,6 +35,7 @@ from .models import (
     extract_wikilink_target,
     to_wikilink,
 )
+from .policies import find_policy_path
 from .render import render_mermaid_dag, update_study_map_and_roadmaps
 
 
@@ -339,8 +341,8 @@ def _export_pack_internal(
             for pol_name in (src.learn_policy, src.review_policy):
                 if pol_name == "none" or pol_name in policies_seen:
                     continue
-                pol_src = graph.config.policies_path / "pedagogy" / f"{pol_name}.md"
-                if pol_src.exists():
+                pol_src, _ = find_policy_path(graph.config, "pedagogy", pol_name)
+                if pol_src is not None and pol_src.exists():
                     if flat:
                         pol_dst = out_dir / f"policy-{pol_src.name}"
                     else:
@@ -497,9 +499,9 @@ def share_pack(
     """Share skill(s), a branch, or a standalone pedagogy policy as a file or GitHub Gist."""
     if policy:
         pol_clean = policy.removesuffix(".md").strip()
-        pol_path = graph.config.policies_path / "pedagogy" / f"{pol_clean}.md"
-        if not pol_path.exists():
-            raise FileNotFoundError(f"Pedagogy policy not found: {pol_path}")
+        pol_path, _ = find_policy_path(graph.config, "pedagogy", pol_clean)
+        if pol_path is None or not pol_path.exists():
+            raise FileNotFoundError(f"Pedagogy policy not found: {pol_clean}")
         raw_pol = pol_path.read_text(encoding="utf-8")
         _, pol_body = split_frontmatter(raw_pol)
         if gist:
@@ -971,16 +973,23 @@ def import_pack(
     imported_notes: list[str] = []
     similar_existing: list[dict[str, Any]] = []
 
-    # Import bundled or standalone pedagogy policies (respect --overwrite)
+    # Import bundled or standalone pedagogy policies (skip identical copies of bundled built-ins)
     pol_dst_dir = config.policies_path / "pedagogy"
+    builtin_ped_dir = asset_dir("policies") / "pedagogy"
     if policy_files or policy_texts:
         pol_dst_dir.mkdir(parents=True, exist_ok=True)
     for fname, ppath in policy_files:
+        builtin_match = builtin_ped_dir / fname
+        if builtin_match.exists() and ppath.read_bytes() == builtin_match.read_bytes():
+            continue
         dest_pol = pol_dst_dir / fname
         if overwrite or not dest_pol.exists():
             shutil.copy2(ppath, dest_pol)
             imported_policies.append(str(dest_pol))
     for fname, content in policy_texts:
+        builtin_match = builtin_ped_dir / fname
+        if builtin_match.exists() and content == builtin_match.read_text(encoding="utf-8"):
+            continue
         dest_pol = pol_dst_dir / fname
         if overwrite or not dest_pol.exists():
             dest_pol.write_text(content, encoding="utf-8")

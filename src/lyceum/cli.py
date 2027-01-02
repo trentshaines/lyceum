@@ -14,7 +14,7 @@ from .context import build_context
 from .dag import SkillGraph
 from .models import VaultConfig
 from .plugins import RENDERER_GROUP, SCHEDULER_GROUP, discover_plugins
-from .policies import create_policy, list_policy_metadata
+from .policies import create_policy, list_policy_metadata, read_policy
 from .prefs import read_preferences, render_preferences_text, set_preferences
 from .render import (
     BUILTIN_RENDERERS,
@@ -30,6 +30,8 @@ from .revlog import compute_stats, read_events, snapshot_at
 from .scan import scan_vault_notes
 from .schedule import BUILTIN_SCHEDULERS, VALID_EVIDENCE, build_due_queue, record_attempt
 from .vault_ops import (
+    auto_sync_if_needed,
+    compute_bundled_assets_hash,
     create_skill,
     export_pack,
     import_pack,
@@ -43,6 +45,7 @@ from .vault_ops import (
     share_pack,
     sync_packs,
     update_skill,
+    upgrade_lyceum,
 )
 
 
@@ -90,6 +93,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
         gpath = save_global_config(
             {
                 "default_vault": res["vault_root"],
+                "synced_assets_hash": compute_bundled_assets_hash(),
+                "synced_version": __version__,
                 **({"sandbox_dir": str(Path(args.sandbox_dir).expanduser().resolve())} if args.sandbox_dir else {}),
             }
         )
@@ -702,13 +707,15 @@ def _cmd_policies(args: argparse.Namespace) -> int:
     if ped_meta:
         for p in ped_meta:
             lo, hi = p["best_for_levels"]
-            lines.append(f"  - {p['name']:<22} [{p['role']:<6} L{lo}-L{hi}]  {p['description']}")
+            src_tag = "vault" if p.get("source") == "vault" else "builtin"
+            lines.append(f"  - {p['name']:<22} [{p['role']:<6} L{lo}-L{hi} · {src_tag:<7}]  {p['description']}")
     else:
         lines.append("  (none)")
     lines.append(f"\nNote policies (default: {cfg.default_note_policy}):")
     if note_meta:
         for p in note_meta:
-            lines.append(f"  - {p['name']:<22} {p['description']}")
+            src_tag = "vault" if p.get("source") == "vault" else "builtin"
+            lines.append(f"  - {p['name']:<22} [{src_tag:<7}]  {p['description']}")
     else:
         lines.append("  (none)")
     lines.append(f"\nGrounding default: {cfg.default_grounding} (strict | guided | open)")
@@ -720,6 +727,15 @@ def _cmd_policies(args: argparse.Namespace) -> int:
 
 def _cmd_policy(args: argparse.Namespace) -> int:
     cfg = VaultConfig.load(_find_vault_root(args.vault))
+    if args.policy_action == "show":
+        res = read_policy(cfg, args.name, kind=args.kind)
+        if args.raw:
+            _emit(res, args.json, res["raw_text"].rstrip())
+        else:
+            header = f"# {res['name']} ({res['kind']} · {res['source']} · hash: {res['policy_hash']})"
+            _emit(res, args.json, f"{header}\n\n{res['rendered_body']}")
+        return 0
+
     if args.policy_action != "new":
         raise ValueError(f"Unknown policy action: {args.policy_action}")
 
@@ -754,6 +770,54 @@ def _cmd_policy(args: argparse.Namespace) -> int:
     if res.get("set_default"):
         msg += f"\nSet as vault default ({res['set_default']}={res['name']})."
     _emit(res, args.json, msg)
+    return 0
+
+
+def _cmd_upgrade(args: argparse.Namespace) -> int:
+    vault_root: Path | None = None
+    if args.vault:
+        vault_root = Path(args.vault).expanduser().resolve()
+    else:
+        try:
+            vault_root = _find_vault_root(None)
+        except Exception:
+            vault_root = None
+
+    res = upgrade_lyceum(
+        vault_root,
+        sync_only=args.sync_only,
+        check_only=args.check,
+        refresh_policies=args.refresh_policies,
+    )
+    sync = res["sync"]
+    lines = [f"Lyceum v{sync['version']} (install: {res['install']['method']}, assets: {sync['assets_hash']})"]
+    if res.get("mode") == "check":
+        if sync["up_to_date"]:
+            lines.append("  Installed agent skills & Obsidian plugin are up to date.")
+        else:
+            if sync["updated_skills"]:
+                lines.append(f"  Outdated skills ({len(sync['updated_skills'])}): run `lyceum upgrade --sync-only`")
+            if sync["updated_plugin"]:
+                lines.append(f"  Outdated Obsidian plugin ({len(sync['updated_plugin'])} file(s)): run `lyceum upgrade --sync-only`")
+    else:
+        if not res.get("package_upgrade", {}).get("skipped", True):
+            lines.append(f"  Package upgraded via: {res['package_upgrade']['command']}")
+        if sync["updated_skills"]:
+            lines.append(f"  Refreshed {len(sync['updated_skills'])} agent skill file(s).")
+        if sync["updated_plugin"]:
+            lines.append(f"  Refreshed Obsidian plugin ({len(sync['updated_plugin'])} file(s) — reload Obsidian to activate).")
+        if sync["pruned_builtins"]:
+            lines.append(f"  Switched {len(sync['pruned_builtins'])} built-in policy copy(ies) back to auto-updating package built-ins.")
+        if sync["up_to_date"]:
+            lines.append("  All installed skills and plugins are already up to date.")
+    remaining_shadowed = [p for p in sync["shadowed_builtins"] if p not in sync["pruned_builtins"]]
+    if remaining_shadowed:
+        names = ", ".join(Path(p).name for p in remaining_shadowed)
+        lines.append(
+            f"  Note: Vault overrides built-in policy file(s): {names}. "
+            "Run `lyceum upgrade --refresh-policies` to switch them back to auto-updating built-ins."
+        )
+    _emit(res, args.json, "\n".join(lines))
     return 0
 
 
@@ -1019,8 +1083,14 @@ def build_parser() -> argparse.ArgumentParser:
     s_pol.set_defaults(func=_cmd_policies)
 
     # policy
-    s_pol_mgmt = sub.add_parser("policy", parents=[common], help="Create or fork custom pedagogy/note policies")
+    s_pol_mgmt = sub.add_parser("policy", parents=[common], help="Inspect, create, or fork custom pedagogy/note policies")
     pol_sub = s_pol_mgmt.add_subparsers(dest="policy_action", required=True)
+    s_pol_show = pol_sub.add_parser("show", parents=[common], help="Inspect a built-in or vault policy (with rendered {{params}})")
+    s_pol_show.add_argument("name", help="Policy name (e.g., lyceum-default, fast-gist)")
+    s_pol_show.add_argument("--kind", choices=["pedagogy", "notes"], default="pedagogy", help="Policy kind (default: pedagogy)")
+    s_pol_show.add_argument("--raw", action="store_true", help="Print raw Markdown including YAML frontmatter")
+    s_pol_show.set_defaults(func=_cmd_policy)
+
     s_pol_new = pol_sub.add_parser("new", parents=[common], help="Create or fork a validated Markdown policy in Learning/policies/")
     s_pol_new.add_argument("name", help="Policy slug (e.g., feynman-drill, interview-prep)")
     s_pol_new.add_argument("--kind", choices=["pedagogy", "notes"], default="pedagogy", help="Policy folder (default: pedagogy)")
@@ -1034,17 +1104,31 @@ def build_parser() -> argparse.ArgumentParser:
     s_pol_new.add_argument("--set-default", action="store_true", help="Set this new policy as the vault default")
     s_pol_new.set_defaults(func=_cmd_policy)
 
+    # upgrade
+    s_upg = sub.add_parser("upgrade", parents=[common], help="Upgrade Lyceum and refresh installed agent skills & Obsidian plugin")
+    s_upg.add_argument("--sync-only", action="store_true", help="Only refresh installed agent skills & Obsidian plugin (skip package manager)")
+    s_upg.add_argument("--check", action="store_true", help="Check whether installed skills, plugin, or shadowed built-in policies need syncing")
+    s_upg.add_argument("--refresh-policies", action="store_true", help="Remove vault copies of built-in policies so auto-updating package built-ins take over")
+    s_upg.set_defaults(func=_cmd_upgrade)
+
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    explicit_vault = hasattr(args, "vault") and args.vault is not None
     if not hasattr(args, "vault"):
         args.vault = None
     if not hasattr(args, "json"):
         args.json = False
     try:
+        if args.command not in {"init", "upgrade"}:
+            try:
+                vroot = _find_vault_root(args.vault) if explicit_vault else None
+                auto_sync_if_needed(vroot, explicit_vault=explicit_vault)
+            except Exception:
+                pass
         return args.func(args)
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

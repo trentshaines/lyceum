@@ -68,6 +68,10 @@ lyceum init --new ~/MyStudy --with-example --install-skill all+global
 
 `lyceum init` automatically installs and registers the **Obsidian Skill Graph** plugin in `.obsidian/plugins/lyceum/` (reload Obsidian with `Cmd+P → Reload app without saving` and click the graph icon in the left ribbon).
 
+### Updating Lyceum
+
+Run `lyceum upgrade` (or upgrade via your package manager — `uv tool upgrade lyceum`, `brew upgrade lyceum`, or `pip install -U ...`). Built-in policies always resolve live from the package, and any already-installed agent skills (`SKILL.md`) and Obsidian plugin auto-sync silently on the very next `lyceum` command.
+
 ---
 
 ## What It Adds to Your Vault
@@ -135,7 +139,8 @@ You rarely need to run these directly — your agent calls them atomically (`--v
 | `lyceum export <dir> [--under\|--skill ...]` | Export a GitHub-ready Learning Pack (`README.md`, `pack.yaml`, `Skills/`, `policies/`) |
 | `lyceum import <url\|gist\|file\|dir>` | Import & non-destructively merge a Learning Pack from GitHub, Gist, URL, `.md`, or folder |
 | `lyceum sync-packs` | Pull upstream updates for subscribed packs in `Learning/Packs.md` without touching personal progress |
-| `lyceum policies` / `lyceum policy new <name>` | List active policies/plugins or create/fork a validated custom policy (`--from <base>`) |
+| `lyceum policies` / `lyceum policy new\|show <name>` | List active policies, inspect rendered policies, or create/fork a custom policy (`--from <base>`) |
+| `lyceum upgrade [--sync-only \| --check]` | Upgrade Lyceum and refresh installed agent skills & Obsidian plugin (`--refresh-policies` clears shadowed built-ins) |
 
 Custom schedulers and renderers can also be plugged in via Python entry points (`lyceum.schedulers`, `lyceum.renderers`).
 
