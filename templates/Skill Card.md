@@ -22,7 +22,6 @@ review_interval:
 stability:
 difficulty:
 fail_streak: 0
-checks_at_level: 0
 subskills: []
 tags:
   - skill

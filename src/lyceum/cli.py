@@ -28,7 +28,7 @@ from .render import (
 )
 from .revlog import compute_stats, read_events, snapshot_at
 from .scan import scan_vault_notes
-from .schedule import BUILTIN_SCHEDULERS, build_due_queue, record_attempt
+from .schedule import BUILTIN_SCHEDULERS, VALID_EVIDENCE, build_due_queue, record_attempt
 from .vault_ops import (
     create_skill,
     export_pack,
@@ -303,6 +303,27 @@ def _cmd_log(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emit_record_outcome(
+    cfg: VaultConfig,
+    card: Any,
+    outcome: Any,
+    *,
+    focus: str | None,
+    as_json: bool,
+) -> int:
+    card.save()
+    refreshed = SkillGraph.load(cfg)
+    update_study_map_and_roadmaps(refreshed)
+
+    lines = [outcome.note]
+    if outcome.implicit_updates:
+        credited = ", ".join(f"{u['skill']} (+{u['bonus_days']}d)" for u in outcome.implicit_updates)
+        lines.append(f"Implicit prerequisite credit: {credited}")
+    lines.append("\n" + render_skill_ascii(card, focus=focus))
+    _emit(outcome.to_dict(), as_json, "\n".join(lines))
+    return 0
+
+
 def _cmd_record(args: argparse.Namespace) -> int:
     cfg = VaultConfig.load(_find_vault_root(args.vault))
     graph = SkillGraph.load(cfg)
@@ -312,34 +333,40 @@ def _cmd_record(args: argparse.Namespace) -> int:
         return 1
 
     today = dt.date.fromisoformat(args.today) if args.today else dt.date.today()
-    passed = args.result == "pass" if args.result else True
     outcome = record_attempt(
         card,
         cfg,
-        passed=passed,
+        level=args.level,
+        evidence=args.evidence,
+        miss=args.miss,
         today=today,
         subskill_name=args.subskill,
-        unprompted=not args.prompted,
-        edge_case=args.edge_case,
-        high_confidence=args.high_confidence,
         rating=args.rating,
-        is_review=args.review,
-        set_level=args.set_level,
-        force=args.force,
+        is_review=bool(args.rating),
         graph=graph,
     )
-    card.save()
+    return _emit_record_outcome(cfg, card, outcome, focus=args.subskill, as_json=args.json)
 
-    refreshed = SkillGraph.load(cfg)
-    update_study_map_and_roadmaps(refreshed)
 
-    lines = [outcome.note]
-    if outcome.implicit_updates:
-        credited = ", ".join(f"{u['skill']} (+{u['bonus_days']}d)" for u in outcome.implicit_updates)
-        lines.append(f"Implicit prerequisite credit: {credited}")
-    lines.append("\n" + render_skill_ascii(card, focus=args.subskill))
-    _emit(outcome.to_dict(), args.json, "\n".join(lines))
-    return 0
+def _cmd_review(args: argparse.Namespace) -> int:
+    cfg = VaultConfig.load(_find_vault_root(args.vault))
+    graph = SkillGraph.load(cfg)
+    card = graph.resolve(args.skill)
+    if not card:
+        print(f"Skill not found: {args.skill}", file=sys.stderr)
+        return 1
+
+    today = dt.date.fromisoformat(args.today) if args.today else dt.date.today()
+    outcome = record_attempt(
+        card,
+        cfg,
+        today=today,
+        subskill_name=args.subskill,
+        rating=args.rating,
+        is_review=True,
+        graph=graph,
+    )
+    return _emit_record_outcome(cfg, card, outcome, focus=args.subskill, as_json=args.json)
 
 
 def _cmd_map(args: argparse.Namespace) -> int:
@@ -854,19 +881,32 @@ def build_parser() -> argparse.ArgumentParser:
     s_log.set_defaults(func=_cmd_log)
 
     # record
-    s_rec = sub.add_parser("record", parents=[common], help="Record a check, spaced review, or diagnostic placement")
+    s_rec = sub.add_parser(
+        "record",
+        parents=[common],
+        help="Record an evidence-backed mastery assessment (--level + --evidence) or a missed check (--miss)",
+    )
     s_rec.add_argument("skill", help="Skill title")
     s_rec.add_argument("--subskill", help="Specific inline subskill name")
-    s_rec.add_argument("--result", choices=["pass", "fail"], help="Outcome of the check")
-    s_rec.add_argument("--rating", choices=["again", "hard", "good", "easy"], help="Anki-style rating (overrides result)")
-    s_rec.add_argument("--set-level", type=int, choices=[0, 1, 2, 3, 4, 5], help="Diagnostic placement or holistic jump (0-4; 5 requires --force)")
-    s_rec.add_argument("--force", action="store_true", help="User-declared override (marks level as user-declared; required to set 5/5 directly)")
-    s_rec.add_argument("--prompted", action="store_true", help="Mark recall as immediately prompted (caps at 2/5 gist)")
-    s_rec.add_argument("--edge-case", action="store_true", help="Passed adversarial/edge-case check (for Level 5)")
-    s_rec.add_argument("--high-confidence", action="store_true", help="Treat pass as 'easy'")
-    s_rec.add_argument("--review", action="store_true", help="Mark as a spaced review check")
+    s_rec.add_argument("--level", type=int, choices=[0, 1, 2, 3, 4, 5], help="Assessed mastery level (0-5)")
+    s_rec.add_argument(
+        "--evidence",
+        choices=list(VALID_EVIDENCE),
+        default="unprompted",
+        help="Evidence backing --level: prompted (<=2), unprompted (<=4), edge-case (<=5), declared (<=5)",
+    )
+    s_rec.add_argument("--miss", action="store_true", help="Record a missed check (2 consecutive misses demote by 1)")
+    s_rec.add_argument("--rating", choices=["again", "hard", "good", "easy"], help="Shortcut for spaced review rating (see `lyceum review`)")
     s_rec.add_argument("--today", help="Override ISO date (YYYY-MM-DD)")
     s_rec.set_defaults(func=_cmd_record)
+
+    # review
+    s_rev = sub.add_parser("review", parents=[common], help="Record an Anki-style spaced review rating (again|hard|good|easy)")
+    s_rev.add_argument("skill", help="Skill title")
+    s_rev.add_argument("--rating", choices=["again", "hard", "good", "easy"], required=True, help="Spaced review rating")
+    s_rev.add_argument("--subskill", help="Optional inline subskill name")
+    s_rev.add_argument("--today", help="Override ISO date (YYYY-MM-DD)")
+    s_rev.set_defaults(func=_cmd_review)
 
     # map
     s_map = sub.add_parser("map", parents=[common], help="Regenerate Study Map.md (Mermaid), Study Map.canvas, or print an ASCII DAG")

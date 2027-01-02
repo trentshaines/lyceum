@@ -6,7 +6,19 @@ You don't need to fork Lyceum to experiment with new teaching methods or share c
 
 ## 1. Create & Share a Custom Learning Policy (Zero Forking)
 
-Every skill uses a plain Markdown policy file in `Learning/policies/pedagogy/`. The mastery contract (`0–5` rubric, unprompted recall, `--edge-case` for L5, spaced review scheduling) lives in `Learning/Config.md` and `lyceum record`, so your policy only needs to describe **how the tutor should teach and probe**.
+Every skill uses a plain Markdown policy file in `Learning/policies/pedagogy/`. Your policy owns **100% of pacing and pedagogy** (how to teach, probe, and decide when to raise a level), while the kernel enforces **one shared 4-row Evidence Contract** across every policy:
+
+| `--evidence` | Meaning | Max `--level` |
+|---|---|---|
+| `prompted` | Answered right after explanation | `0–2` (Gist) |
+| `unprompted` | Independent recall / derivation | `0–4` (Independent) |
+| `edge-case` | Survived adversarial / teachable probe | `0–5` (Teachable) |
+| `declared` | User explicitly asked to self-declare | `0–5` *(tagged in metadata)* |
+
+**What your policy calls:**
+- Assess / confirm / jump: `lyceum record "<Skill>" --subskill "<Sub>" --level <0-5> --evidence prompted|unprompted|edge-case|declared`
+- Miss: `lyceum record "<Skill>" --subskill "<Sub>" --miss` *(2 consecutive misses demote by 1)*
+- Spaced review: `lyceum review "<Skill>" [--subskill "<Sub>"] --rating again|hard|good|easy`
 
 Create one in one command (or fork an existing policy) — or drop a `.md` file straight into `Learning/policies/pedagogy/`:
 
@@ -23,7 +35,6 @@ name: feynman-drill
 role: learn
 description: "Explain simply as if teaching a sharp peer, then probe gaps"
 best_for_levels: [0, 5]
-default_record_kind: check
 params:
   max_attempts_before_explain: 2
 ---
@@ -32,10 +43,10 @@ params:
 
 1. Ask the learner to explain the concept simply as if teaching a sharp peer, with one concrete example.
 2. Spot the exact point where hand-waving or hidden assumptions appear and probe just that gap (explain directly after {{max_attempts_before_explain}} failed attempts).
-3. Keep each turn short (1 question at a time) and record checks with `lyceum record "<Skill>" --subskill "<Sub>" --result pass|fail [--prompted] [--edge-case]`.
+3. Keep each turn short (1 question at a time) and record progress with `lyceum record "<Skill>" --subskill "<Sub>" --level <0-5> --evidence prompted|unprompted|edge-case|declared` (or `--miss`).
 ```
 
-Any `{{param}}` placeholder in the Markdown body is rendered automatically from `params:` before the agent sees it, and `role` (`learn` | `review` | `both`) + `description` make the policy appear automatically in `lyceum prefs`.
+Any `{{param}}` placeholder in the Markdown body is rendered automatically from `params:` before the agent sees it, `role` (`learn` | `review` | `both`) + `description` make the policy appear automatically in `lyceum prefs`, `lyceum policies`, and `lyceum context`, and `lyceum lint` validates all policy files.
 
 Attach it to any skill (or make it your default with `lyceum prefs --set learn_policy=feynman-drill`):
 

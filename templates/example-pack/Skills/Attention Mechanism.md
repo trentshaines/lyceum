@@ -16,20 +16,13 @@ last_tested:
 next_review:
 review_interval:
 fail_streak: 0
-checks_at_level: 0
 subskills:
   - name: "Scaled dot-product attention math and sqrt(d_k) scaling"
     level: 0
-    checks: 0
-    unprompted: false
   - name: "Causal masking in autoregressive decoders"
     level: 0
-    checks: 0
-    unprompted: false
   - name: "Multi-head projections and tensor shapes"
     level: 0
-    checks: 0
-    unprompted: false
 tags:
   - skill
   - ml-systems

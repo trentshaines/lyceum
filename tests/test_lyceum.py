@@ -205,12 +205,9 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             pol = resolve_policy(cfg, card)
             self.assertEqual(pol.learning_policy, "lyceum-default")
             self.assertEqual(pol.best_for_levels, [0, 5])
-            self.assertEqual(pol.default_record_kind, "check")
             self.assertEqual(pol.params["max_attempts_before_explain"], 3)
             self.assertIn("explain after 3 failed attempts", pol.pedagogy_body)
             self.assertNotIn("{{max_attempts_before_explain}}", pol.pedagogy_body)
-            self.assertEqual(cfg.checks_to_advance, 2)
-            self.assertTrue(cfg.require_unprompted)
 
             # Original faithful Jane Street policy also resolves cleanly
             js_card = create_skill(cfg, "OrigJS", domain="General", learn_policy="jane-street-socratic")
@@ -221,7 +218,6 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             # Verify another pedagogy renders {{param}} cleanly & keeps policy-local params
             anki_card = create_skill(cfg, "Vocab", domain="General", learn_policy="anki-recall", review_policy="anki-recall")
             anki_pol = resolve_policy(cfg, anki_card)
-            self.assertEqual(anki_pol.default_record_kind, "review")
             self.assertEqual(anki_pol.best_for_levels, [2, 5])
             self.assertEqual(anki_pol.params["max_cards_per_burst"], 10)
             self.assertIn("up to 10 overdue skills", anki_pol.pedagogy_body)
@@ -229,43 +225,47 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             self.assertIsNotNone(anki_pol.policy_hash)
             self.assertNotIn("devils_advocate", anki_pol.params)
 
-            # Diagnostic placement at 3/5
-            r0 = record_attempt(card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", set_level=3)
-            self.assertEqual(r0.new_level, 3)
+            # 4-row stateless Evidence Contract:
+            # prompted <= 2, unprompted <= 4, edge-case <= 5, declared <= 5
+            r0 = record_attempt(card, cfg, level=2, evidence="prompted", today=today, subskill_name="Put-Call Parity")
+            self.assertEqual(r0.new_level, 2)
+            self.assertEqual(r0.evidence, "prompted")
 
-            # Two prompted checks should NOT advance
-            record_attempt(card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=False)
-            r_prompted = record_attempt(
-                card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=False
-            )
-            self.assertEqual(r_prompted.new_level, 3)
+            with self.assertRaises(ValueError):
+                record_attempt(card, cfg, level=3, evidence="prompted", today=today, subskill_name="Put-Call Parity")
 
-            # Unprompted check advances to 4/5
-            r_prom = record_attempt(card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=True)
+            # Unprompted check confirms or raises up to 4/5
+            r_conf = record_attempt(card, cfg, level=3, evidence="unprompted", today=today, subskill_name="Put-Call Parity")
+            self.assertEqual(r_conf.new_level, 3)
+            r_prom = record_attempt(card, cfg, level=4, evidence="unprompted", today=today, subskill_name="Put-Call Parity")
             self.assertEqual(r_prom.new_level, 4)
             self.assertLess(card.mastery, 4)  # Greeks still 0
 
-            # Level 5 requires --edge-case
-            record_attempt(card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=True)
-            r_no_edge = record_attempt(
-                card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=True, edge_case=False
-            )
-            self.assertEqual(r_no_edge.new_level, 4)
-            r_edge = record_attempt(
-                card, cfg, passed=True, today=today, subskill_name="Put-Call Parity", unprompted=True, edge_case=True
-            )
+            # Level 5 requires edge-case (or declared)
+            with self.assertRaises(ValueError):
+                record_attempt(card, cfg, level=5, evidence="unprompted", today=today, subskill_name="Put-Call Parity")
+            r_edge = record_attempt(card, cfg, level=5, evidence="edge-case", today=today, subskill_name="Put-Call Parity")
             self.assertEqual(r_edge.new_level, 5)
+            self.assertEqual(r_edge.evidence, "edge-case")
 
-            # Failing a spaced review drops level by 1
+            # Two consecutive misses demote by 1
+            r_m1 = record_attempt(card, cfg, miss=True, today=today, subskill_name="Put-Call Parity")
+            self.assertEqual(r_m1.new_level, 5)
+            r_m2 = record_attempt(card, cfg, miss=True, today=today, subskill_name="Put-Call Parity")
+            self.assertEqual(r_m2.new_level, 4)
+
+            # Failing a spaced review drops level by 1 immediately
             r_fail = record_attempt(
-                card, cfg, passed=False, today=today + dt.timedelta(days=5), subskill_name="Put-Call Parity", is_review=True
+                card, cfg, today=today + dt.timedelta(days=5), subskill_name="Put-Call Parity", rating="again", is_review=True
             )
-            self.assertEqual(r_fail.new_level, 4)
+            self.assertEqual(r_fail.new_level, 3)
             self.assertEqual(r_fail.review_interval, 1)
 
             # Verify append-only revlog + stats
             events = read_events(cfg.revlog_path, skill="Options")
-            self.assertEqual(len(events), 8)
+            self.assertEqual(len(events), 7)
+            self.assertEqual(events[0]["evidence"], "prompted")
+            self.assertEqual(events[3]["evidence"], "edge-case")
             stats = compute_stats(cfg.revlog_path, today=today + dt.timedelta(days=5))
             self.assertEqual(stats["total_scored"], 7)
             self.assertEqual(stats["streak_days"], 1)
@@ -281,7 +281,7 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             # Default vault is learn-only (opt-in spaced repetition): zero surprise Anki backlog
             default_card = create_skill(cfg, "OneOff", domain="CS", subskills=["Core"], target_level=4)
             self.assertEqual(default_card.review_policy, "none")
-            record_attempt(default_card, cfg, passed=True, today=today, subskill_name="Core", set_level=2)
+            record_attempt(default_card, cfg, level=2, evidence="prompted", today=today, subskill_name="Core")
             default_card.save()
             self.assertIsNone(default_card.next_review)
             status_in_prog = render_status_tree_ascii(
@@ -291,7 +291,7 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             self.assertIn("last 3d ago", status_in_prog)
             self.assertNotIn("overdue", status_in_prog)
 
-            record_attempt(default_card, cfg, passed=True, today=today, subskill_name="Core", set_level=4)
+            record_attempt(default_card, cfg, level=4, evidence="unprompted", today=today, subskill_name="Core")
             default_card.save()
             self.assertEqual(default_card.active_phase, "complete")
             self.assertIsNone(default_card.next_review)
@@ -304,11 +304,11 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             )
             self.assertEqual(loop_card.active_policy, "lyceum-default")
             self.assertEqual(loop_card.active_phase, "learn")
-            record_attempt(loop_card, cfg, passed=True, today=today, subskill_name="Core", set_level=4)
+            record_attempt(loop_card, cfg, level=4, evidence="unprompted", today=today, subskill_name="Core")
             self.assertEqual(loop_card.active_policy, "anki-recall")
             self.assertEqual(loop_card.active_phase, "review")
             record_attempt(
-                loop_card, cfg, passed=False, today=today + dt.timedelta(days=2), subskill_name="Core", is_review=True
+                loop_card, cfg, today=today + dt.timedelta(days=2), subskill_name="Core", rating="again", is_review=True
             )
             self.assertEqual(loop_card.mastery, 3)
             self.assertEqual(loop_card.active_policy, "lyceum-default")
@@ -331,15 +331,15 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             b.save()
 
             # Dec 1: Attention placed at 2 (learn)
-            record_attempt(a, cfg, passed=True, today=dt.date(2026, 12, 1), subskill_name="QKV", set_level=2)
+            record_attempt(a, cfg, level=2, evidence="prompted", today=dt.date(2026, 12, 1), subskill_name="QKV")
             a.save()
             # Dec 5: Attention reaches 4 (transitions to review phase)
-            record_attempt(a, cfg, passed=True, today=dt.date(2026, 12, 5), subskill_name="QKV", set_level=4)
+            record_attempt(a, cfg, level=4, evidence="unprompted", today=dt.date(2026, 12, 5), subskill_name="QKV")
             a.save()
             # Dec 12: Attention fails spaced review -> drops back to 3 (learn phase); KV Cache starts at 1
-            record_attempt(a, cfg, passed=False, today=dt.date(2026, 12, 12), subskill_name="QKV", is_review=True)
+            record_attempt(a, cfg, today=dt.date(2026, 12, 12), subskill_name="QKV", rating="again", is_review=True)
             a.save()
-            record_attempt(b, cfg, passed=True, today=dt.date(2026, 12, 12), subskill_name="Mem", set_level=1)
+            record_attempt(b, cfg, level=1, evidence="prompted", today=dt.date(2026, 12, 12), subskill_name="Mem")
             b.save()
 
             graph = SkillGraph.load(cfg)
@@ -402,7 +402,7 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             )
             self.assertEqual(maint.active_phase, "maintain")
             self.assertEqual(maint.active_policy, "anki-recall")
-            record_attempt(maint, cfg, passed=True, today=today, subskill_name="Chain rule", set_level=3)
+            record_attempt(maint, cfg, level=3, evidence="unprompted", today=today, subskill_name="Chain rule")
             maint.save()
 
             graph = SkillGraph.load(cfg)
@@ -441,7 +441,7 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
                 part_of=["Information Theory", "ML Losses"],
                 subskills=["Forward vs Reverse KL"],
             )
-            record_attempt(kl, cfg, passed=True, today=today, subskill_name="Forward vs Reverse KL", set_level=4)
+            record_attempt(kl, cfg, level=4, evidence="unprompted", today=today, subskill_name="Forward vs Reverse KL")
             kl.save()
 
             graph = SkillGraph.load(cfg)
@@ -496,7 +496,7 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             )
 
             # Place prereq at 3/5 (sets initial FSRS stability & next_review)
-            record_attempt(prereq, cfg, passed=True, today=today, subskill_name="QKV", set_level=3)
+            record_attempt(prereq, cfg, level=3, evidence="unprompted", today=today, subskill_name="QKV")
             prereq.save()
             self.assertIsNotNone(prereq.stability)
             prereq_due_before = prereq.next_review
@@ -507,10 +507,10 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             out = record_attempt(
                 child_card,
                 cfg,
-                passed=True,
                 today=today,
                 subskill_name="Memory math",
                 rating="easy",
+                is_review=True,
                 graph=graph,
             )
             child_card.save()
@@ -529,10 +529,10 @@ class TestSchedulersRevlogAndFire(unittest.TestCase):
             out_fail = record_attempt(
                 child_card,
                 cfg,
-                passed=False,
                 today=today + dt.timedelta(days=2),
                 subskill_name="Memory math",
                 rating="again",
+                is_review=True,
             )
             self.assertLess(child_card.stability, s_before)
             self.assertEqual(out_fail.rating, "again")
@@ -572,7 +572,7 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
                 subskills=["Memory math", "GQA tradeoffs"],
                 priority="high",
             )
-            record_attempt(base, cfg, passed=True, today=dt.date(2026, 12, 26), subskill_name="Memory math", set_level=4)
+            record_attempt(base, cfg, level=4, evidence="unprompted", today=dt.date(2026, 12, 26), subskill_name="Memory math")
             base.body = base.body.replace(
                 "<!-- tutor:log:end -->",
                 "- **2026-12-26:** Private misconception.\n<!-- tutor:log:end -->",
@@ -686,7 +686,7 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
             fgraph = SkillGraph.load(fcfg)
             fsvd = fgraph.skills["SVD"]
             self.assertIn("Confusing U and V^T order", fsvd.body)
-            record_attempt(fsvd, fcfg, passed=True, today=dt.date(2026, 12, 26), subskill_name="Geometric picture", set_level=3)
+            record_attempt(fsvd, fcfg, level=3, evidence="unprompted", today=dt.date(2026, 12, 26), subskill_name="Geometric picture")
             fsvd.save()
 
             # Author updates curriculum (adds a second subskill + new source) and re-exports v2
@@ -926,7 +926,7 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
 
                 # Friend studies Dynamic Programming (earns level 3, adds personal note & working notes)
                 f_dp = SkillGraph.load(fcfg).skills["Dynamic Programming"]
-                record_attempt(f_dp, fcfg, passed=True, today=dt.date(2026, 12, 29), subskill_name="State transitions", set_level=3)
+                record_attempt(f_dp, fcfg, level=3, evidence="unprompted", today=dt.date(2026, 12, 29), subskill_name="State transitions")
                 f_dp.notes.append("[[My Personal DP Note]]")
                 f_dp.body += "Friend private note must survive sync-packs.\n"
                 f_dp.save()
@@ -1097,7 +1097,7 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
 
             # Policy hash is logged into events.jsonl for empirical version tracking
             c = create_skill(cfg, "Vectors", domain="Math", subskills=["Dot product"])
-            record_attempt(c, cfg, passed=True, today=dt.date(2026, 6, 1), subskill_name="Dot product", set_level=2)
+            record_attempt(c, cfg, level=2, evidence="prompted", today=dt.date(2026, 6, 1), subskill_name="Dot product")
             ev = read_events(cfg.revlog_path, skill="Vectors")[-1]
             self.assertEqual(ev["policy"], "feynman-drill")
             self.assertEqual(ev["policy_hash"], pol.policy_hash)
@@ -1114,7 +1114,7 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
                 rc_bad = cli_main(["prefs", "--vault", str(root), "--set", "scheduler=bogus"])
             self.assertEqual(rc_bad, 1)
 
-    def test_evidence_tiered_mastery_user_declared_fast_gist_and_policy_cli(self) -> None:
+    def test_evidence_ledger_fast_gist_review_cli_and_policy_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             init_vault(root, mode="new", install_skills=[])
@@ -1143,26 +1143,36 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
             ctx = build_context(graph, "Storage Engines")
             avail_names = {p["name"] for p in ctx["available_policies"]}
             self.assertTrue({"fast-gist", "lyceum-default", "jane-street-socratic", "anki-recall"}.issubset(avail_names))
-
-            # 2. Tier 1 (L0 -> L2): prompted checks advance 0->1->2, then cap at 2/5
-            r1 = record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", unprompted=False)
-            self.assertEqual(r1.new_level, 1)
-            r2 = record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", unprompted=False)
-            self.assertEqual(r2.new_level, 2)
-            # Prompted checks at L2 cannot cross to L3
-            record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", unprompted=False)
-            r3 = record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", unprompted=False)
-            self.assertEqual(r3.new_level, 2)
-            self.assertIn("cap at 2/5", r3.note)
-
-            # fast-gist --set-level 2 --prompted completes target_level=2 as 'complete' (NOT 'mastered')
-            r_sub2 = record_attempt(
-                card, cfg, passed=True, today=today, subskill_name="B+Trees vs LSM", set_level=2, unprompted=False
+            self.assertEqual(
+                ctx["evidence_contract"]["evidence_max_level"],
+                {"prompted": 2, "unprompted": 4, "edge-case": 5, "declared": 5},
             )
-            self.assertEqual(r_sub2.new_level, 2)
+
+            # 2. Fast-gist flow via CLI `lyceum record --level 2 --evidence prompted` -> status 'complete' (NOT 'mastered')
+            for sub_name in ("Disk vs RAM", "B+Trees vs LSM"):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(
+                        [
+                            "record",
+                            "Storage Engines",
+                            "--vault",
+                            str(root),
+                            "--subskill",
+                            sub_name,
+                            "--level",
+                            "2",
+                            "--evidence",
+                            "prompted",
+                            "--today",
+                            today.isoformat(),
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+
+            card = SkillGraph.load(cfg).skills["Storage Engines"]
             self.assertEqual(card.mastery, 2)
             self.assertEqual(card.status, "complete")
-            card.save()
 
             ascii_card = render_skill_ascii(card)
             self.assertIn("style: fast-gist · goal: 2/5 (gist) · status: complete", ascii_card)
@@ -1170,26 +1180,20 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
             self.assertIn("complete (2/5)", tree_txt)
 
             # 3. Fluid depth on demand: unprompted checks climb past L2 even on a fast-gist card
-            record_attempt(card, cfg, passed=True, today=today, subskill_name="B+Trees vs LSM", unprompted=True)
-            r_deep = record_attempt(card, cfg, passed=True, today=today, subskill_name="B+Trees vs LSM", unprompted=True)
-            self.assertEqual(r_deep.new_level, 3)
+            r_deep = record_attempt(card, cfg, level=4, evidence="unprompted", today=today, subskill_name="B+Trees vs LSM")
+            self.assertEqual(r_deep.new_level, 4)
+            self.assertEqual(r_deep.evidence, "unprompted")
 
-            # 4. Skip guards: prompted >2 and level 5 rejected without --force
+            # 4. Evidence Contract enforcement: prompted >2 and unprompted == 5 rejected
             with self.assertRaises(ValueError):
-                record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", set_level=3, unprompted=False)
+                record_attempt(card, cfg, level=3, evidence="prompted", today=today, subskill_name="Disk vs RAM")
             with self.assertRaises(ValueError):
-                record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", set_level=5, unprompted=True)
+                record_attempt(card, cfg, level=5, evidence="unprompted", today=today, subskill_name="Disk vs RAM")
 
-            # Holistic unprompted mid-session jump (2 -> 4) logs kind='jump'
-            r_jump = record_attempt(card, cfg, passed=True, today=today, subskill_name="Disk vs RAM", set_level=4, unprompted=True)
-            self.assertEqual(r_jump.kind, "jump")
-            self.assertEqual(r_jump.new_level, 4)
-            self.assertFalse(r_jump.declared)
-
-            # Explicit --force user-declared override logs kind='user_declared', persists & renders legibly
-            buf_force = io.StringIO()
-            with redirect_stdout(buf_force):
-                rc_f = cli_main(
+            # 5. User-declared metadata via `--evidence declared`, kept out of `lyceum status` text, cleared on real check
+            buf_decl = io.StringIO()
+            with redirect_stdout(buf_decl):
+                rc_d = cli_main(
                     [
                         "record",
                         "Storage Engines",
@@ -1197,32 +1201,57 @@ class TestGraphRefactoringAndPacks(unittest.TestCase):
                         str(root),
                         "--subskill",
                         "B+Trees vs LSM",
-                        "--set-level",
+                        "--level",
                         "5",
-                        "--force",
+                        "--evidence",
+                        "declared",
                         "--today",
                         today.isoformat(),
                     ]
                 )
-            self.assertEqual(rc_f, 0)
-            self.assertIn("User-declared at level 5/5", buf_force.getvalue())
-            self.assertNotIn("includes user-declared", buf_force.getvalue())
+            self.assertEqual(rc_d, 0)
+            self.assertIn("User-declared", buf_decl.getvalue())
+            self.assertNotIn("includes user-declared", buf_decl.getvalue())
 
             reloaded = SkillGraph.load(cfg).skills["Storage Engines"]
             b_sub = next(s for s in reloaded.subskills if s.name == "B+Trees vs LSM")
             self.assertTrue(b_sub.declared)
             ev_decl = read_events(cfg.revlog_path, skill="Storage Engines")[-1]
             self.assertEqual(ev_decl["kind"], "user_declared")
+            self.assertEqual(ev_decl["evidence"], "declared")
             self.assertEqual(ev_decl["result"], "declared")
 
-            # Passing an actual check clears user-declared status cleanly
-            record_attempt(reloaded, cfg, passed=True, today=today, subskill_name="B+Trees vs LSM", unprompted=True, edge_case=True)
+            # Real edge-case check clears declared metadata cleanly
+            record_attempt(reloaded, cfg, level=5, evidence="edge-case", today=today, subskill_name="B+Trees vs LSM")
             reloaded.save()
             b_sub_verified = next(s for s in SkillGraph.load(cfg).skills["Storage Engines"].subskills if s.name == "B+Trees vs LSM")
             self.assertFalse(b_sub_verified.declared)
             self.assertNotIn("declared:", reloaded.path.read_text(encoding="utf-8"))
 
-            # 5. CLI `lyceum policy new` (fork + set-default) & `lyceum policies` output & policy lint
+            # 6. Dedicated `lyceum review <skill> --rating ...` CLI command
+            buf_rev = io.StringIO()
+            with redirect_stdout(buf_rev):
+                rc_rev = cli_main(
+                    [
+                        "review",
+                        "Storage Engines",
+                        "--vault",
+                        str(root),
+                        "--subskill",
+                        "B+Trees vs LSM",
+                        "--rating",
+                        "again",
+                        "--today",
+                        today.isoformat(),
+                    ]
+                )
+            self.assertEqual(rc_rev, 0)
+            self.assertEqual(
+                next(s for s in SkillGraph.load(cfg).skills["Storage Engines"].subskills if s.name == "B+Trees vs LSM").level,
+                4,
+            )
+
+            # 7. CLI `lyceum policy new` (fork + set-default) & `lyceum policies` output & policy lint
             buf_p = io.StringIO()
             with redirect_stdout(buf_p):
                 rc_p = cli_main(

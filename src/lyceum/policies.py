@@ -1,11 +1,11 @@
 """Data-driven Policy loader (pedagogy + note-taking) with lightweight {{param}} rendering and version hashing.
 
 Strict separation of concerns:
-- Mastery progression rules (what 0..5 means) live in VaultConfig (Config.md) so
-  every pedagogy shares ONE coherent scoring contract.
+- The 4-row Evidence Contract (`prompted<=2`, `unprompted<=4`, `edge-case<=5`, `declared<=5`)
+  lives in `schedule.py` so every pedagogy shares ONE coherent scoring ledger.
 - Pedagogy policies declare a tiny self-describing header (`policy_type`, `name`,
-  `role`, `description`, `best_for_levels`, `default_record_kind`) plus optional
-  `params:` substituted cleanly into `{{param}}` placeholders in the Markdown body.
+  `role`, `description`, `best_for_levels`) plus optional `params:` substituted
+  cleanly into `{{param}}` placeholders in the Markdown body.
 """
 from __future__ import annotations
 
@@ -137,7 +137,6 @@ def create_policy(
             eff_levels = [0, 5]
 
         eff_desc = (description or str(base_fm.get("description") or f"Custom {eff_role} policy ({slug})")).strip()
-        default_kind = "review" if eff_role == "review" else str(base_fm.get("default_record_kind") or "check")
 
         fm: dict[str, Any] = {
             "policy_type": "pedagogy",
@@ -145,7 +144,6 @@ def create_policy(
             "role": eff_role,
             "description": eff_desc,
             "best_for_levels": eff_levels,
-            "default_record_kind": default_kind,
         }
         if from_policy:
             fm["forked_from"] = from_policy.strip()
@@ -161,9 +159,9 @@ def create_policy(
                 if base_body.strip()
                 else (
                     f"# Learning Policy: {title}\n\n"
-                    f"1. Describe how the tutor should introduce concepts, probe understanding, and handle mistakes.\n"
+                    f"1. Describe how the tutor should introduce concepts, probe understanding, and pace checks.\n"
                     f"2. Keep each turn concise (one focused question at a time) and adapt to `Learner Profile.md`.\n"
-                    f"3. Record checks atomically with `lyceum record \"<Skill>\" --subskill \"<Sub>\" --result pass|fail [--prompted] [--edge-case]`.\n"
+                    f"3. Record progress via `lyceum record \"<Skill>\" --subskill \"<Sub>\" --level <0-5> --evidence prompted|unprompted|edge-case|declared` (or `--miss`).\n"
                 )
             )
         )
@@ -289,7 +287,6 @@ class ResolvedPolicy:
     role: str = "both"
     description: str = ""
     best_for_levels: list[int] = field(default_factory=lambda: [0, 5])
-    default_record_kind: str = "check"  # "check" | "review"
     params: dict[str, Any] = field(default_factory=dict)
     policy_hash: str | None = None
     pedagogy_path: Path | None = None
@@ -304,7 +301,6 @@ class ResolvedPolicy:
             "role": self.role,
             "description": self.description,
             "best_for_levels": self.best_for_levels,
-            "default_record_kind": self.default_record_kind,
             "params": self.params,
             "policy_hash": self.policy_hash,
             "pedagogy_path": str(self.pedagogy_path) if self.pedagogy_path else None,
@@ -349,7 +345,6 @@ def resolve_policy(
     else:
         best_for = [0, 5]
 
-    default_kind = str(ped_fm.get("default_record_kind") or "check")
     raw_params = ped_fm.get("params")
     params = dict(raw_params) if isinstance(raw_params, dict) else {}
     rendered_ped = render_policy_body(ped_raw_body, params)
@@ -361,7 +356,6 @@ def resolve_policy(
         role=str(ped_fm.get("role") or "both").strip().lower(),
         description=str(ped_fm.get("description") or "").strip(),
         best_for_levels=best_for,
-        default_record_kind=default_kind,
         params=params,
         policy_hash=pol_hash,
         pedagogy_path=ped_path,

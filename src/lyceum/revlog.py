@@ -30,11 +30,14 @@ class ReviewEvent:
     interval: int | None
     policy: str
     policy_hash: str | None = None
+    evidence: str | None = None  # "prompted" | "unprompted" | "edge-case" | "declared" | "review" | "miss" | "implicit"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         if data.get("policy_hash") is None:
             data.pop("policy_hash", None)
+        if data.get("evidence") is None:
+            data.pop("evidence", None)
         return data
 
 

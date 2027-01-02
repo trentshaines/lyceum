@@ -93,10 +93,12 @@ Your existing evergreen notes stay untouched — Skill Cards link to them cleanl
 
 *(See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design principles, primitives, and modularity boundaries.)*
 
-- **Adaptive `teach ↔ drill` + faithful Jane Street Socratic:**
+- **Adaptive `teach ↔ drill`, fast gist & faithful Jane Street Socratic:**
   - `lyceum-default.md` calibrates quickly, explains concisely at `L0–L1` (`teach`), and requires strict unprompted Socratic checks (`drill`) to earn `L3–L5`.
+  - `fast-gist.md` delivers a high-signal ~15 min/card mental-model sprint (`2/5` gist) with fluid depth on demand.
   - `jane-street-socratic.md` preserves Jane Street's strict original Socratic rules verbatim on Lyceum plumbing.
   - `anki-recall.md` runs brisk spaced reviews when opted in (spaced repetition is off by default so active learning stays guilt-free; enable per skill, via `--priority maintain`, or vault-wide with `lyceum prefs --set review_policy=anki-recall`).
+  - All policies share one stateless **4-row Evidence Contract** (`prompted` ≤ `2/5`, `unprompted` ≤ `4/5`, `edge-case` ≤ `5/5`, `declared` ≤ `5/5`).
 - **Declarative preferences (`lyceum prefs`):** Manage vault defaults (`Config.md`) and learning style (`Learner Profile.md` — `grounding`, `curriculum_style`, `interactive_coding`, `learn_while_coding`) through one validated CLI; preferences set to `ask` are gathered just-in-time, and durable patterns can be saved globally or on specific topic nodes.
 - **Arbitrary-depth skill graph:** Connect skills with `part_of:` (multi-parent containment at any depth), `depends_on:` (prerequisites), and `related:` (lateral links), with fail-fast cycle/link checks and curation linting (`lyceum lint`).
 - **Source grounding:** Attach papers, essays, textbooks, or clipped vault notes (`sources:`) with `grounding: strict | guided | open` so the tutor reads and cites the actual source.
@@ -120,7 +122,8 @@ You rarely need to run these directly — your agent calls them atomically (`--v
 | `lyceum new <title> ...` | Create a Skill Card (`--part-of`, `--depends-on`, `--related`, `--note`, `--source`, `--grounding`, `--subskill`, `--reason`) |
 | `lyceum update <skill> ...` | Atomically update metadata, links, subskills, or goal with cycle/typo guards (`--reason`) |
 | `lyceum log <skill> <msg>` | Log a dated misconception/checkpoint (or `--pitfall` for curated `## Common Pitfalls`) |
-| `lyceum record <skill> ...` | Record check/review/placement (`--result`, `--rating`, `--set-level`, `--prompted`, `--edge-case`, `--review`) |
+| `lyceum record <skill> ...` | Record an evidence-backed assessment (`--level 0-5 --evidence prompted\|unprompted\|edge-case\|declared`) or `--miss` |
+| `lyceum review <skill> --rating ...` | Record an Anki-style spaced review rating (`again\|hard\|good\|easy`) |
 | `lyceum promote <skill> <subskill>` | Split a subskill into its own Skill Card (`--direction part\|child\|prereq`, `--reason`) |
 | `lyceum merge <source> <target>` | Merge two Skill Cards and rewire all incoming links (`--reason`) |
 | `lyceum lint` | Check cycles, broken links, subskill bloat, domain drift, and redundant edges |
@@ -132,7 +135,7 @@ You rarely need to run these directly — your agent calls them atomically (`--v
 | `lyceum export <dir> [--under\|--skill ...]` | Export a GitHub-ready Learning Pack (`README.md`, `pack.yaml`, `Skills/`, `policies/`) |
 | `lyceum import <url\|gist\|file\|dir>` | Import & non-destructively merge a Learning Pack from GitHub, Gist, URL, `.md`, or folder |
 | `lyceum sync-packs` | Pull upstream updates for subscribed packs in `Learning/Packs.md` without touching personal progress |
-| `lyceum policies` | List active policies, schedulers, renderers, and installed plugins |
+| `lyceum policies` / `lyceum policy new <name>` | List active policies/plugins or create/fork a validated custom policy (`--from <base>`) |
 
 Custom schedulers and renderers can also be plugged in via Python entry points (`lyceum.schedulers`, `lyceum.renderers`).
 

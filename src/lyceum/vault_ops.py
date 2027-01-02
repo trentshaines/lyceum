@@ -919,7 +919,7 @@ def promote_subskill(
         goal=f"Split from [[{parent.title}]] subskill: {sub.name}",
     )
     new_card.mastery = sub.level
-    new_card.checks_at_level = sub.checks
+    new_card.declared = sub.declared
     new_card.recompute_mastery()
     new_card.save()
 
@@ -987,7 +987,7 @@ def merge_skills(
                 dst.subskills.append(s)
                 existing_names.add(s.name.lower())
     elif src.title.lower() not in existing_names:
-        dst.subskills.append(Subskill(name=src.title, level=src.mastery, checks=src.checks_at_level))
+        dst.subskills.append(Subskill(name=src.title, level=src.mastery, declared=src.declared))
 
     exclude = {dst.title.lower(), src.title.lower()}
     dst.part_of = _dedup_links(dst.part_of + src.part_of, exclude_lower=exclude)

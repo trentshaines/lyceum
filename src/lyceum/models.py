@@ -37,7 +37,6 @@ SKILL_KEY_ORDER = [
     "stability",
     "difficulty",
     "fail_streak",
-    "checks_at_level",
     "declared",
     "subskills",
     "tags",
@@ -110,9 +109,6 @@ class VaultConfig:
     vault_indexing: str = "focused"  # "focused" | "full"
     default_target_level: int = 4
     prereq_ready_level: int = 3
-    checks_to_advance: int = 2
-    require_unprompted: bool = True
-    require_edge_case_for_l5: bool = True
     review_ladder: list[int] = field(default_factory=lambda: [1, 3, 7, 21, 60])
     renderers: list[str] = field(default_factory=lambda: ["mermaid", "canvas"])
 
@@ -196,9 +192,6 @@ class VaultConfig:
             vault_indexing=str(raw.get("vault_indexing") or "focused"),
             default_target_level=int(raw.get("default_target_level") or 4),
             prereq_ready_level=int(raw.get("prereq_ready_level") or 3),
-            checks_to_advance=int(raw.get("checks_to_advance") or 2),
-            require_unprompted=bool(raw.get("require_unprompted", True)),
-            require_edge_case_for_l5=bool(raw.get("require_edge_case_for_l5", True)),
             review_ladder=ladder,
             renderers=renderers,
         )
@@ -217,7 +210,6 @@ class VaultConfig:
             "default_grounding": self.default_grounding,
             "vault_indexing": self.vault_indexing,
             "default_target_level": self.default_target_level,
-            "checks_to_advance": self.checks_to_advance,
             "review_ladder": self.review_ladder,
             "renderers": self.renderers,
         }
@@ -226,7 +218,7 @@ class VaultConfig:
             "Edit the YAML properties above directly in Obsidian.\n\n"
             "- **`scheduler`**: `ladder` *(default)* or `fsrs` *(Anki-grade adaptive intervals)*\n"
             "- **`implicit_credit`**: `true` refreshes prerequisites when you pass an advanced skill\n"
-            "- **`default_learn_policy`**: `lyceum-default` *(fork)* or `jane-street-socratic` *(original)*\n"
+            "- **`default_learn_policy`**: `lyceum-default`, `fast-gist`, `jane-street-socratic`, or any custom policy\n"
             "- **`default_review_policy`**: `none` *(default, opt-in per skill)* or `anki-recall` *(vault-wide spaced review after mastery)*\n"
             "- **`default_note_policy`**: `ask` *(default)*, `auto`, or `manual`\n"
             "- **`default_grounding`**: `strict`, `guided`, or `open`\n"
@@ -250,7 +242,6 @@ class VaultConfig:
                     "default_grounding": self.default_grounding,
                     "vault_indexing": self.vault_indexing,
                     "default_target_level": self.default_target_level,
-                    "checks_to_advance": self.checks_to_advance,
                     "review_ladder": self.review_ladder,
                     "renderers": self.renderers,
                 }
@@ -263,16 +254,12 @@ class VaultConfig:
 class Subskill:
     name: str
     level: int = 0
-    checks: int = 0
-    unprompted: bool = False
     declared: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "name": self.name,
             "level": max(0, min(5, int(self.level))),
-            "checks": max(0, int(self.checks)),
-            "unprompted": bool(self.unprompted),
         }
         if self.declared:
             out["declared"] = True
@@ -283,8 +270,6 @@ class Subskill:
         return cls(
             name=str(d.get("name") or "").strip(),
             level=max(0, min(5, int(d.get("level") or 0))),
-            checks=max(0, int(d.get("checks") or 0)),
-            unprompted=bool(d.get("unprompted", False)),
             declared=bool(d.get("declared", False)),
         )
 
@@ -315,7 +300,6 @@ class SkillCard:
     stability: float | None = None
     difficulty: float | None = None
     fail_streak: int = 0
-    checks_at_level: int = 0
     declared: bool = False
     subskills: list[Subskill] = field(default_factory=list)
     tags: list[str] = field(default_factory=lambda: ["skill"])
@@ -391,7 +375,7 @@ class SkillCard:
                 if isinstance(item, dict) and item.get("name"):
                     subskills.append(Subskill.from_dict(item))
 
-        known = set(SKILL_KEY_ORDER) | {"skill", "learning_policy"}
+        known = set(SKILL_KEY_ORDER) | {"skill", "learning_policy", "checks_at_level"}
         extra = {k: v for k, v in fm.items() if k not in known}
 
         default_lp = config.default_learn_policy if config else "lyceum-default"
@@ -442,7 +426,6 @@ class SkillCard:
             stability=_opt_float(fm.get("stability")),
             difficulty=_opt_float(fm.get("difficulty")),
             fail_streak=max(0, int(fm.get("fail_streak") or 0)),
-            checks_at_level=max(0, int(fm.get("checks_at_level") or 0)),
             declared=bool(fm.get("declared", False)),
             subskills=subskills,
             tags=_str_list("tags") or ["skill"],
@@ -475,7 +458,6 @@ class SkillCard:
             "stability": round(self.stability, 2) if self.stability is not None else None,
             "difficulty": round(self.difficulty, 2) if self.difficulty is not None else None,
             "fail_streak": self.fail_streak,
-            "checks_at_level": self.checks_at_level,
             "subskills": [s.to_dict() for s in self.subskills],
             "tags": self.tags,
         }

@@ -179,8 +179,7 @@ def _clean_card_for_export(
         stability=None,
         difficulty=None,
         fail_streak=0,
-        checks_at_level=0,
-        subskills=[Subskill(name=s.name, level=0, checks=0, unprompted=False) for s in src.subskills],
+        subskills=[Subskill(name=s.name, level=0) for s in src.subskills],
         tags=list(src.tags),
         body=_strip_private_body(src.body),
     )
@@ -677,7 +676,7 @@ def _merge_curriculum_card(local: SkillCard, incoming: SkillCard) -> None:
     existing_sub = {s.name.lower() for s in local.subskills}
     for sub in incoming.subskills:
         if sub.name.lower() not in existing_sub:
-            local.subskills.append(Subskill(name=sub.name, level=0, checks=0, unprompted=False))
+            local.subskills.append(Subskill(name=sub.name, level=0))
             existing_sub.add(sub.name.lower())
 
     # Merge shareable body sections (Goal if placeholder, Study Guide, Common Pitfalls)

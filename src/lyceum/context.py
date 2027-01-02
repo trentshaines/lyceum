@@ -12,6 +12,7 @@ from .dag import SkillGraph
 from .models import extract_wikilink_target
 from .policies import list_policy_metadata, resolve_policy
 from .revlog import read_events
+from .schedule import evidence_contract_dict
 from .vault_ops import load_global_config
 
 TEXT_SOURCE_EXTS = {".md", ".txt", ".rst", ".py", ".ts", ".js", ".cpp", ".h", ".c", ".rs", ".sql", ".sh", ".yaml", ".yml", ".json"}
@@ -129,7 +130,7 @@ def build_context(
                 queue.append(par)
 
     policy = resolve_policy(graph.config, card, override=policy_override)
-    recent_reviews = read_events(graph.config.revlog_path, skill=card.title, limit=5)
+    recent_reviews = read_events(graph.config.revlog_path, skill=card.title, limit=10)
     loaded_sources = _resolve_sources(
         graph,
         note_index,
@@ -147,13 +148,7 @@ def build_context(
         "skill": card.to_summary_dict(),
         "body": card.body.strip(),
         "sandbox_dir": sandbox_dir,
-        "mastery_contract": {
-            "checks_to_advance": graph.config.checks_to_advance,
-            "require_unprompted": graph.config.require_unprompted,
-            "require_edge_case_for_l5": graph.config.require_edge_case_for_l5,
-            "prereq_ready_level": graph.config.prereq_ready_level,
-            "scheduler": graph.config.scheduler,
-        },
+        "evidence_contract": evidence_contract_dict(graph.config),
         "neighborhood": {
             "part_of": [_brief_node(t) for t in graph.parents.get(card.title, [])],
             "ancestors": ancestors,
